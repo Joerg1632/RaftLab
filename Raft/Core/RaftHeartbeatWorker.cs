@@ -87,6 +87,21 @@ public sealed class RaftHeartbeatWorker : BackgroundService
         var request = node.PrepareAppendEntries(peerId);
         if (request is null)
             return;
+        
+        if (request.Entries.Count > 0)
+        {
+            logger.LogInformation(
+                "SEND AppendEntries to {PeerId}: Term={Term}, PrevLogIndex={Prev}, " +
+                "Entries={Count}, FirstIndex={First}, LastIndex={Last}, LeaderCommit={Commit}",
+                peerId,
+                request.Term,
+                request.PrevLogIndex,
+                request.Entries.Count,
+                request.PrevLogIndex + 1,
+                request.PrevLogIndex + request.Entries.Count,
+                request.LeaderCommit
+            );
+        }
 
         try
         {
@@ -118,6 +133,22 @@ public sealed class RaftHeartbeatWorker : BackgroundService
                 request,
                 result
             );
+            
+            if (request.Entries.Count > 0 || !result.Success)
+            {
+                var state = node.GetPeerReplicationState(peerId);
+
+                logger.LogInformation(
+                    "RESPONSE from {PeerId}: Success={Success}, Term={Term}, " +
+                    "NextIndex={Next}, MatchIndex={Match}, CommitIndex={Commit}",
+                    peerId,
+                    result.Success,
+                    result.Term,
+                    state?.nextIndex,
+                    state?.matchIndex,
+                    node.GetCommitIndex()
+                );
+            }
 
             if (!result.Success)
             {

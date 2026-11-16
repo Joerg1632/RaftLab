@@ -18,7 +18,10 @@ public sealed class RaftNode
     private readonly RaftOptions options;
     private readonly Dictionary<string, long> nextIndex = new (StringComparer.Ordinal);
     private readonly Dictionary<string, long> matchIndex = new (StringComparer.Ordinal);
-    
+    private readonly StateMachine stateMachine = new();
+    private readonly Dictionary<long, CommandResult> appliedResults = new();
+
+    private long lastApplied = 0;
     private long electionStartedAt;
     private int electionTimeoutMs;
 
@@ -31,6 +34,19 @@ public sealed class RaftNode
             StringComparer.Ordinal);
 
         ResetElectionTimer();
+    }
+    
+    private void ApplyCommittedEntries()
+    {
+        while (lastApplied < commitIndex)
+        {
+            var index = lastApplied + 1;
+            var entry = log[checked((int)(index - 1))];
+            var result = stateMachine.Apply(entry.Command);
+
+            appliedResults[index] = result;
+            lastApplied = index;
+        }
     }
     
     private void AdvanceCommitIndex()
@@ -49,6 +65,7 @@ public sealed class RaftNode
             if (replicatedCount >= majority)
             {
                 commitIndex = index;
+                ApplyCommittedEntries();
                 return;
             }
         }
@@ -79,6 +96,20 @@ public sealed class RaftNode
     {
         nextIndex.Clear();
         matchIndex.Clear();
+    }
+    
+    public CommandResult? TryGetAppliedResult(long index, long term)
+    {
+        lock (sync)
+        {
+            if (index <= 0 || index > lastApplied || index > log.Count)
+                return null;
+
+            if (log[checked((int)(index - 1))].Term != term)
+                return null;
+
+            return appliedResults.GetValueOrDefault(index);
+        }
     }
     
     public long GetCommitIndex()
@@ -267,6 +298,7 @@ public sealed class RaftNode
             var startPosition = checked((int)(next - 1));
             var entries = log
                 .Skip(startPosition)
+                .Take(options.MaxEntriesPerAppend)
                 .ToArray();
 
             return new AppendEntriesRequest(
@@ -416,6 +448,8 @@ public sealed class RaftNode
                 if (newCommitIndex > commitIndex)
                     commitIndex = newCommitIndex;
             }
+            
+            ApplyCommittedEntries();
 
             return new AppendEntriesResponse(currentTerm, true);
         }

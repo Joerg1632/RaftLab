@@ -15,6 +15,13 @@ if (string.IsNullOrWhiteSpace(options.NodeId) ||
         $"Unknown Raft node: {options.NodeId}");
 }
 
+if (options.MaxEntriesPerAppend <= 0)
+{
+    throw new InvalidOperationException(
+        "MaxEntriesPerAppend must be greater than zero."
+    );
+}
+
 if (options.ElectionTimeoutMinMs <= 0 ||
     options.ElectionTimeoutMaxMs <= options.ElectionTimeoutMinMs)
 {
@@ -54,10 +61,27 @@ app.MapPost("/raft/request-vote",
     });
 
 app.MapPost("/raft/append-entries",
-    (AppendEntriesRequest request, RaftNode node) =>
+    (
+        AppendEntriesRequest request,
+        RaftNode node,
+        ILogger<Program> logger
+    ) =>
     {
         var response = node.HandleAppendEntries(request);
-        
+        if (request.Entries is { Count: > 0 } || !response.Success)
+        {
+            logger.LogInformation(
+                "RECEIVE AppendEntries from {LeaderId}: " +
+                "PrevLogIndex={Prev}, Entries={Count}, " +
+                "Success={Success}, CommitIndex={Commit}",
+                request.LeaderId,
+                request.PrevLogIndex,
+                request.Entries?.Count ?? 0,
+                response.Success,
+                node.GetCommitIndex()
+            );
+        }
+
         return Results.Ok(response);
     });
 
@@ -101,27 +125,20 @@ app.MapPost("/entries", async (
 
     var (index, term) = result.Value;
     var startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
-    while (System.Diagnostics.Stopwatch.GetElapsedTime(startedAt) < TimeSpan.FromSeconds(3))
+    var timeout = TimeSpan.FromSeconds(3);
+    while (System.Diagnostics.Stopwatch.GetElapsedTime(startedAt) < timeout)
     {
-        if (node.IsEntryCommitted(index, term))
-        {
-            return Results.Ok(new
-            {
-                Index = index,
-                Term = term,
-                Committed = true
-            });
-        }
+        var appliedResult = node.TryGetAppliedResult(index, term);
+        if (appliedResult is not null)
+            return Results.Ok(appliedResult);
 
         await Task.Delay(50, cancellationToken);
     }
 
-    return Results.Accepted("/log", new
-    {
-        Index = index,
-        Term = term,
-        Committed = false
-    });
+    return Results.Json(
+        new { Error = "Command result is not available yet" }, 
+        statusCode: StatusCodes.Status504GatewayTimeout
+    );
 });
     
 app.Run();    
