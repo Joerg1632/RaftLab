@@ -519,4 +519,20 @@ public sealed class RaftNode
                    log[checked((int)(index - 1))].Term == term;
         }
     }
+    
+    public HashtablePostOutput[] GetUserLog()
+    {
+        lock (sync)
+        {
+            return log
+                .Where(entry =>
+                    entry.Command.Type == CommandType.Set)
+                .Select(entry =>
+                    new HashtablePostOutput(
+                        entry.Command.Key!,
+                        entry.Command.Value
+                    ))
+                .ToArray();
+        }
+    }
 }

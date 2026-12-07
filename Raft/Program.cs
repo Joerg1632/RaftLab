@@ -1,6 +1,7 @@
 using Raft.Configuration;
 using Raft.Core;
 using Raft.Dto;
+using Raft.Client;
 
 var builder = WebApplication.CreateBuilder(args);
 var options = builder.Configuration
@@ -39,6 +40,7 @@ if (options.HeartbeatIntervalMs <= 0 ||
 builder.WebHost.UseUrls(options.Nodes[options.NodeId]);
 builder.Services.AddSingleton(options);
 builder.Services.AddSingleton<RaftNode>();
+builder.Services.AddSingleton<KeyValueService>();
 builder.Services.AddHostedService<RaftWorker>();
 builder.Services.AddHttpClient("raft", client =>
 {
@@ -98,7 +100,9 @@ app.MapGet("/debug/node", (RaftOptions raft) =>
     });
 });
 
-app.MapGet("/log", (RaftNode node) => Results.Ok(node.GetLogSnapshot()));
+app.MapGet("/debug/log",
+    (RaftNode node) =>
+        Results.Ok(node.GetLogSnapshot()));
 
 app.MapPost("/entries", async (
     ClientEntryRequest request,
@@ -142,5 +146,7 @@ app.MapPost("/entries", async (
         statusCode: StatusCodes.Status504GatewayTimeout
     );
 });
+
+app.MapKeyValueEndpoints();
     
 app.Run();    
