@@ -2,5 +2,5 @@
 
 public record LogEntry(
     long Term,
-    string Command
+    RaftCommand Command
 );

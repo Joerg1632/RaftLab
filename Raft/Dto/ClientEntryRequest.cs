@@ -1,3 +1,5 @@
-﻿namespace Raft.Dto;
+﻿using Raft.Core;
 
-public sealed record ClientEntryRequest(string Command);
+namespace Raft.Dto;
+
+public sealed record ClientEntryRequest(RaftCommand Command);

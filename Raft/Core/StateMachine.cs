@@ -1,37 +1,61 @@
+using System.Text.Json;
+
 namespace Raft.Core;
 
 public sealed record CommandResult(
     bool Success,
-    string? Value,
+    JsonElement? Value,
     string? Error = null
 );
 
 public sealed class StateMachine
 {
-    private readonly Dictionary<string, string> state = new();
+    private readonly Dictionary<string, JsonElement> state = new(
+        StringComparer.Ordinal
+    );
 
-    public CommandResult Apply(string command)
+    public CommandResult Apply(RaftCommand command)
     {
-        if (command.StartsWith("SET ", StringComparison.OrdinalIgnoreCase))
+        if (!command.IsValid())
         {
-            var parts = command[4..].Split('=', 2);
-
-            if (parts.Length != 2 || string.IsNullOrWhiteSpace(parts[0]))
-                return new CommandResult(false, null, "Invalid SET command");
-
-            state[parts[0].Trim()] = parts[1];
-            return new CommandResult(true, parts[1]);
+            return new CommandResult(
+                false,
+                null,
+                "Invalid command"
+            );
         }
 
-        if (command.StartsWith("GET ", StringComparison.OrdinalIgnoreCase))
+        return command.Type switch
         {
-            var key = command[4..].Trim();
+            CommandType.Set => ApplySet(command),
+            CommandType.Get => ApplyGet(command),
+            CommandType.NoOp => new CommandResult(true, null),
 
-            return state.TryGetValue(key, out var value)
-                ? new CommandResult(true, value)
-                : new CommandResult(false, null, "Key not found");
-        }
+            _ => new CommandResult(
+                false,
+                null,
+                "Unknown command"
+            )
+        };
+    }
 
-        return new CommandResult(false, null, "Unknown command");
+    private CommandResult ApplySet(RaftCommand command)
+    {
+        var value = command.Value.Clone();
+        state[command.Key!] = value;
+
+        return new CommandResult(true, value);
+    }
+    
+    private CommandResult ApplyGet(RaftCommand command)
+    {
+        if (state.TryGetValue(command.Key!, out var value))
+            return new CommandResult(true, value);
+
+        return new CommandResult(
+            false,
+            null,
+            "Key not found"
+        );
     }
 }

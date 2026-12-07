@@ -105,11 +105,13 @@ app.MapPost("/entries", async (
     RaftNode node,
     CancellationToken cancellationToken) =>
 {
-    if (string.IsNullOrWhiteSpace(request.Command))
+    if (request.Command is null ||
+        !request.Command.IsValid() ||
+        request.Command.Type == CommandType.NoOp)
     {
         return Results.BadRequest(new
         {
-            Error = "Command cannot be empty"
+            Error = "Invalid client command"
         });
     }
 

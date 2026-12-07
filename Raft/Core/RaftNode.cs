@@ -213,6 +213,13 @@ public sealed class RaftNode
                 nextIndex[peerId] = firstUnsentIndex;
                 matchIndex[peerId] = 0;
             }
+            
+            log.Add(new LogEntry(
+                currentTerm,
+                new RaftCommand(CommandType.NoOp)
+            ));
+
+            AdvanceCommitIndex();
 
             return true;
         }
@@ -390,7 +397,9 @@ public sealed class RaftNode
             {
                 if (entry is null ||
                     entry.Term <= 0 ||
-                    entry.Term > request.Term)
+                    entry.Term > request.Term||
+                    entry.Command is null ||
+                    !entry.Command.IsValid())
                 {
                     return new AppendEntriesResponse(currentTerm, false);
                 }
@@ -455,12 +464,18 @@ public sealed class RaftNode
         }
     }
     
-    public (long Index, long Term)? TryAppendClientEntry(string command)
+    public (long Index, long Term)? TryAppendClientEntry(RaftCommand command)
     {
         lock (sync)
         {
             if (role != NodeRole.Leader)
                 return null;
+
+            if (!command.IsValid() ||
+                command.Type == CommandType.NoOp)
+            {
+                throw new ArgumentException("Invalid client command");
+            }
 
             var entry = new LogEntry(currentTerm, command);
 
