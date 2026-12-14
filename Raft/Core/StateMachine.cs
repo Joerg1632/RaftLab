@@ -49,7 +49,12 @@ public sealed class StateMachine
     
     private CommandResult ApplyGet(RaftCommand command)
     {
-        if (state.TryGetValue(command.Key!, out var value))
+        return Read(command.Key!);
+    }
+    
+    public CommandResult Read(string key)
+    {
+        if (state.TryGetValue(key, out var value))
             return new CommandResult(true, value);
 
         return new CommandResult(

@@ -12,36 +12,43 @@ public sealed class KeyValueService
         this.node = node;
     }
 
-    public async Task<CommandResult> ExecuteAsync(
-        RaftCommand command,
-        CancellationToken cancellationToken)
+    public async Task<(long Index, CommandResult Result)>
+        ExecuteAsync(
+            RaftCommand command,
+            CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        var result = node.TryAppendClientEntry(command);
-        if (result is null)
-        {
-            throw new NotLeaderException(
-                node.GetStatus().LeaderId
-            );
-        }
+        var appended = node.TryAppendClientEntry(
+            command,
+            out var knownLeaderId
+        );
 
-        var (index, term) = result.Value;
+        if (appended is null)
+            throw new NotLeaderException(knownLeaderId);
+
+        var (index, term) = appended.Value;
+
         var startedAt = Stopwatch.GetTimestamp();
         var timeout = TimeSpan.FromSeconds(3);
-        while (Stopwatch.GetElapsedTime(startedAt) < timeout)
-        {
-            var appliedResult =
-                node.TryGetAppliedResult(index, term);
 
-            if (appliedResult is not null)
-                return appliedResult;
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var (exists, result) =
+                node.GetEntryResult(index, term);
+
+            if (!exists)
+                throw new EntryLostException();
+
+            if (result is not null)
+                return (index, result);
+
+            if (Stopwatch.GetElapsedTime(startedAt) >= timeout)
+                throw new TimeoutException("apply_timeout");
 
             await Task.Delay(50, cancellationToken);
         }
-
-        throw new TimeoutException(
-            "Command result is not available yet"
-        );
     }
 }

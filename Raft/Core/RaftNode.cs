@@ -55,20 +55,25 @@ public sealed class RaftNode
             return;
 
         var majority = memberIds.Count / 2 + 1;
-        for (long index = log.Count; index > commitIndex; index--)
-        {
-            var entry = log[checked((int)(index - 1))];
-            if (entry.Term != currentTerm)
-                continue;
 
-            var replicatedCount = 1 + matchIndex.Values.Count(matched => matched >= index);
-            if (replicatedCount >= majority)
-            {
-                commitIndex = index;
-                ApplyCommittedEntries();
-                return;
-            }
-        }
+        var replicatedIndexes = matchIndex.Values
+            .Append((long)log.Count)
+            .OrderByDescending(index => index)
+            .ToArray();
+
+        var candidateIndex = replicatedIndexes[majority - 1];
+
+        if (candidateIndex <= commitIndex)
+            return;
+
+        var entry = log[checked((int)(candidateIndex - 1))];
+
+        if (entry.Term != currentTerm)
+            return;
+
+        commitIndex = candidateIndex;
+
+        ApplyCommittedEntries();
     }
     
     private void ResetElectionTimer()
@@ -109,6 +114,27 @@ public sealed class RaftNode
                 return null;
 
             return appliedResults.GetValueOrDefault(index);
+        }
+    }
+    
+    public (bool Exists, CommandResult? Result) GetEntryResult(long index, long term)
+    {
+        lock (sync)
+        {
+            if (index <= 0 || index > log.Count)
+                return (false, null);
+
+            var entry = log[checked((int)(index - 1))];
+            if (entry.Term != term)
+                return (false, null);
+
+            if (index > lastApplied)
+                return (true, null);
+
+            return (
+                true,
+                appliedResults.GetValueOrDefault(index)
+            );
         }
     }
     
@@ -359,10 +385,17 @@ public sealed class RaftNode
             if (nextIndex[peerId] != request.PrevLogIndex + 1)
                 return;
 
-            nextIndex[peerId] = Math.Max(
-                matchIndex[peerId] + 1,
+            var newNextIndex = Math.Max(
+                1L,
                 nextIndex[peerId] - 1
             );
+
+            matchIndex[peerId] = Math.Min(
+                matchIndex[peerId],
+                newNextIndex - 1
+            );
+
+            nextIndex[peerId] = newNextIndex;
         }
     }
     
@@ -466,20 +499,28 @@ public sealed class RaftNode
     
     public (long Index, long Term)? TryAppendClientEntry(RaftCommand command)
     {
+        return TryAppendClientEntry(command, out _);
+    }
+
+    public (long Index, long Term)? TryAppendClientEntry(RaftCommand command, out string? knownLeaderId)
+    {
         lock (sync)
         {
+            knownLeaderId = leaderId;
             if (role != NodeRole.Leader)
                 return null;
 
             if (!command.IsValid() ||
                 command.Type == CommandType.NoOp)
             {
-                throw new ArgumentException("Invalid client command");
+                throw new ArgumentException(
+                    "Invalid client command"
+                );
             }
 
             var entry = new LogEntry(currentTerm, command);
-
             log.Add(entry);
+
             AdvanceCommitIndex();
 
             return (log.Count, currentTerm);
@@ -533,6 +574,21 @@ public sealed class RaftNode
                         entry.Command.Value
                     ))
                 .ToArray();
+        }
+    }
+    
+    public CommandResult? TryReadOnLeader(
+        string key,
+        out string? knownLeaderId)
+    {
+        lock (sync)
+        {
+            knownLeaderId = leaderId;
+
+            if (role != NodeRole.Leader)
+                return null;
+
+            return stateMachine.Read(key);
         }
     }
 }

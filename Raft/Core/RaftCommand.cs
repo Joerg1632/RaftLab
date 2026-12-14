@@ -17,13 +17,8 @@ public sealed record RaftCommand(
         return Type switch
         {
             CommandType.Set =>
-                !string.IsNullOrEmpty(Key) &&
-                Value.ValueKind is
-                    JsonValueKind.String or
-                    JsonValueKind.Number or
-                    JsonValueKind.Array or
-                    JsonValueKind.Object or
-                    JsonValueKind.Null,
+                Key is not null &&
+                Value.ValueKind != JsonValueKind.Undefined,
 
             CommandType.Get =>
                 !string.IsNullOrEmpty(Key) &&

@@ -8,5 +8,5 @@ public sealed class RaftOptions
     public int ElectionTimeoutMinMs { get; set; } = 1500;
     public int ElectionTimeoutMaxMs { get; set; } = 3000;
     public int HeartbeatIntervalMs { get; set; } = 300;
-    public int MaxEntriesPerAppend { get; set; } = 5;
+    public int MaxEntriesPerAppend { get; set; } = 100;
 }

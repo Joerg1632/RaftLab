@@ -1,3 +1,5 @@
+using System.Text.Json;
+using Raft.Configuration;
 using Raft.Core;
 using Raft.Dto;
 
@@ -9,112 +11,195 @@ public static class KeyValueEndpoints
         this WebApplication app)
     {
         app.MapPost("/query", PostQueryAsync);
-        app.MapGet("/query", GetQueryAsync);
+        app.MapGet("/query", GetQuery);
 
         app.MapGet("/log", (RaftNode node) =>
             Results.Ok(node.GetUserLog()));
     }
 
     private static async Task<IResult> PostQueryAsync(
-        HashtablePostInput request,
+        HttpRequest request,
         KeyValueService service,
+        RaftOptions options,
         CancellationToken cancellationToken)
     {
-        var command = new RaftCommand(
-            CommandType.Set,
-            request.Key,
-            request.Value
-        );
+        RaftCommand command;
 
-        if (!command.IsValid())
+        try
+        {
+            using var document = await JsonDocument.ParseAsync(
+                request.Body,
+                cancellationToken: cancellationToken
+            );
+
+            var root = document.RootElement;
+
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return ValidationError(
+                    "body",
+                    "Expected JSON object"
+                );
+            }
+
+            if (!root.TryGetProperty("key", out var key) ||
+                key.ValueKind != JsonValueKind.String)
+            {
+                return ValidationError(
+                    "body",
+                    "Key must be a string",
+                    "key"
+                );
+            }
+
+            if (!root.TryGetProperty("value", out var value))
+            {
+                return ValidationError(
+                    "body",
+                    "Value is required",
+                    "value"
+                );
+            }
+
+            command = new RaftCommand(
+                CommandType.Set,
+                key.GetString(),
+                value.Clone()
+            );
+        }
+        catch (JsonException)
         {
             return ValidationError(
                 "body",
-                "Invalid key or value"
+                "Invalid JSON"
             );
         }
 
-        return await ExecuteAsync(
-            command,
-            service,
-            cancellationToken
-        );
+        try
+        {
+            var (index, result) =
+                await service.ExecuteAsync(
+                    command,
+                    cancellationToken
+                );
+
+            if (!result.Success)
+                return Results.Problem("Command execution failed");
+
+            return Results.Ok(
+                new HashtableWriteOutput(index)
+            );
+        }
+        catch (NotLeaderException ex)
+        {
+            return RedirectToLeader(
+                ex.LeaderId,
+                request,
+                options
+            );
+        }
+        catch (EntryLostException)
+        {
+            return Results.Conflict(new
+            {
+                error = "entry_lost"
+            });
+        }
+        catch (TimeoutException)
+        {
+            return Results.Json(
+                new { error = "apply_timeout" },
+                statusCode:
+                    StatusCodes.Status503ServiceUnavailable
+            );
+        }
     }
 
-    private static async Task<IResult> GetQueryAsync(
+    private static IResult GetQuery(
         string? key,
-        KeyValueService service,
-        CancellationToken cancellationToken)
+        HttpRequest request,
+        RaftNode node,
+        RaftOptions options)
     {
         if (string.IsNullOrEmpty(key))
         {
             return ValidationError(
                 "query",
-                "Key cannot be empty"
+                "Key cannot be empty",
+                "key"
             );
         }
 
-        var command = new RaftCommand(
-            CommandType.Get,
-            key
+        var result = node.TryReadOnLeader(
+            key,
+            out var knownLeaderId
         );
 
-        return await ExecuteAsync(
-            command,
-            service,
-            cancellationToken
+        if (result is null)
+        {
+            return RedirectToLeader(
+                knownLeaderId,
+                request,
+                options
+            );
+        }
+
+        if (!result.Success)
+        {
+            return Results.NotFound(new
+            {
+                error = "not_found"
+            });
+        }
+
+        return Results.Ok(
+            new HashtablePostOutput(
+                key,
+                result.Value
+            )
         );
     }
 
-    private static async Task<IResult> ExecuteAsync(
-        RaftCommand command,
-        KeyValueService service,
-        CancellationToken cancellationToken)
+    private static IResult RedirectToLeader(
+        string? leaderId,
+        HttpRequest request,
+        RaftOptions options)
     {
-        try
-        {
-            var result = await service.ExecuteAsync(
-                command,
-                cancellationToken
-            );
-
-            if (!result.Success)
-            {
-                return Results.NotFound(new
-                {
-                    Error = result.Error
-                });
-            }
-
-            return Results.Ok(
-                new HashtablePostOutput(
-                    command.Key!,
-                    result.Value
-                )
-            );
-        }
-        catch (NotLeaderException ex)
-        {
-            return Results.Conflict(new
-            {
-                Error = ex.Message,
-                LeaderId = ex.LeaderId
-            });
-        }
-        catch (TimeoutException ex)
+        if (leaderId is null ||
+            leaderId == options.NodeId ||
+            !options.Nodes.TryGetValue(
+                leaderId,
+                out var address))
         {
             return Results.Json(
-                new { Error = ex.Message },
+                new { error = "leader_unknown" },
                 statusCode:
-                    StatusCodes.Status504GatewayTimeout
+                    StatusCodes.Status503ServiceUnavailable
             );
         }
+
+        var location =
+            address.TrimEnd('/') +
+            request.PathBase.ToUriComponent() +
+            request.Path.ToUriComponent() +
+            request.QueryString.ToUriComponent();
+
+        return Results.Redirect(
+            location,
+            permanent: false,
+            preserveMethod: true
+        );
     }
 
     private static IResult ValidationError(
         string location,
-        string message)
+        string message,
+        string? field = null)
     {
+        var loc = field is null
+            ? new[] { location }
+            : new[] { location, field };
+
         return Results.Json(
             new
             {
@@ -122,7 +207,7 @@ public static class KeyValueEndpoints
                 {
                     new
                     {
-                        loc = new[] { location },
+                        loc,
                         msg = message,
                         type = "value_error"
                     }
