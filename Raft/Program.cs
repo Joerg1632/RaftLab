@@ -37,6 +37,16 @@ if (options.HeartbeatIntervalMs <= 0 ||
         "Invalid heartbeat interval.");
 }
 
+if (options.WorkerTickMs <= 0 ||
+    options.WorkerTickMs > options.HeartbeatIntervalMs ||
+    options.RpcTimeoutMs <= 0 ||
+    options.ApplyTimeoutMs <= 0 ||
+    options.ResultPollIntervalMs <= 0 ||
+    options.ResultPollIntervalMs > options.ApplyTimeoutMs)
+{
+    throw new InvalidOperationException("Invalid Raft timing configuration.");
+}
+
 builder.WebHost.UseUrls(options.Nodes[options.NodeId]);
 builder.Services.AddSingleton(options);
 builder.Services.AddSingleton<RaftNode>();
@@ -44,7 +54,7 @@ builder.Services.AddSingleton<KeyValueService>();
 builder.Services.AddHostedService<RaftWorker>();
 builder.Services.AddHttpClient("raft", client =>
 {
-    client.Timeout = TimeSpan.FromMilliseconds(700);
+    client.Timeout = TimeSpan.FromMilliseconds(options.RpcTimeoutMs);
 });
 builder.Services.AddHostedService<RaftHeartbeatWorker>();
 var app = builder.Build();
@@ -72,14 +82,17 @@ app.MapPost("/raft/append-entries",
         var response = node.HandleAppendEntries(request);
         if (request.Entries is { Count: > 0 } || !response.Success)
         {
-            logger.LogInformation(
+            logger.LogDebug(
                 "RECEIVE AppendEntries from {LeaderId}: " +
                 "PrevLogIndex={Prev}, Entries={Count}, " +
-                "Success={Success}, CommitIndex={Commit}",
+                "Success={Success}, ConflictTerm={ConflictTerm}, " +
+                "ConflictIndex={ConflictIndex}, CommitIndex={Commit}",
                 request.LeaderId,
                 request.PrevLogIndex,
                 request.Entries?.Count ?? 0,
                 response.Success,
+                response.ConflictTerm,
+                response.ConflictIndex,
                 node.GetCommitIndex()
             );
         }
@@ -131,14 +144,14 @@ app.MapPost("/entries", async (
 
     var (index, term) = result.Value;
     var startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
-    var timeout = TimeSpan.FromSeconds(3);
+    var timeout = TimeSpan.FromMilliseconds(options.ApplyTimeoutMs);
     while (System.Diagnostics.Stopwatch.GetElapsedTime(startedAt) < timeout)
     {
         var appliedResult = node.TryGetAppliedResult(index, term);
         if (appliedResult is not null)
             return Results.Ok(appliedResult);
 
-        await Task.Delay(50, cancellationToken);
+        await Task.Delay(options.ResultPollIntervalMs, cancellationToken);
     }
 
     return Results.Json(

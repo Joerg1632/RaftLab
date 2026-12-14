@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Raft.Configuration;
@@ -25,163 +25,140 @@ public sealed class RaftHeartbeatWorker : BackgroundService
         httpClient = httpClientFactory.CreateClient("raft");
     }
 
-    protected override async Task ExecuteAsync(
-        CancellationToken stoppingToken)
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        using var timer = new PeriodicTimer(
-            TimeSpan.FromMilliseconds(50));
-
-        long? lastSentTerm = null;
-        long lastSentAt = 0;
-        try
-        {
-            while (await timer.WaitForNextTickAsync(stoppingToken))
-            {
-                var term = node.GetLeaderTerm();
-                if (term is null)
-                {
-                    lastSentTerm = null;
-                    continue;
-                }
-
-                if (lastSentTerm == term &&
-                    Stopwatch.GetElapsedTime(lastSentAt) <
-                    TimeSpan.FromMilliseconds(options.HeartbeatIntervalMs))
-                {
-                    continue;
-                }
-
-                lastSentTerm = term;
-                lastSentAt = Stopwatch.GetTimestamp();
-
-                await ReplicateToFollowersAsync(stoppingToken);
-            }
-        }
-        catch (OperationCanceledException)
-            when (stoppingToken.IsCancellationRequested)
-        {
-            
-        }
-    }
-    
-    private async Task ReplicateToFollowersAsync(
-        CancellationToken cancellationToken)
-    {
+        // One independent loop per peer. WhenAll joins their lifetimes,
+        // not individual rounds of replication.
         var tasks = options.Nodes
             .Where(peer => peer.Key != options.NodeId)
-            .Select(peer => ReplicateToPeerAsync(
-                peer.Key,
-                peer.Value,
-                cancellationToken
-            ))
+            .Select(peer => RunPeerAsync(peer.Key, peer.Value, stoppingToken))
             .ToArray();
 
-        await Task.WhenAll(tasks);
+        try
+        {
+            await Task.WhenAll(tasks);
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+        }
     }
-    
-    private async Task ReplicateToPeerAsync(
-        string peerId,
-        string address,
+
+    private async Task RunPeerAsync(
+        string peerId, string address, CancellationToken cancellationToken)
+    {
+        var tick = TimeSpan.FromMilliseconds(options.WorkerTickMs);
+        var heartbeat = TimeSpan.FromMilliseconds(options.HeartbeatIntervalMs);
+        long? lastSentTerm = null;
+        long lastSentAt = 0;
+        bool canSendPending = false;
+
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            var term = node.GetLeaderTerm();
+            if (term is null)
+            {
+                lastSentTerm = null;
+                canSendPending = false;
+                await Task.Delay(tick, cancellationToken);
+                continue;
+            }
+
+            // Send a heartbeat when idle. Healthy peers can receive queued
+            // writes on the next tick without waiting a full heartbeat.
+            if (lastSentTerm == term &&
+                Stopwatch.GetElapsedTime(lastSentAt) < heartbeat &&
+                !(canSendPending && node.HasPendingReplication(peerId, term.Value)))
+            {
+                await Task.Delay(tick, cancellationToken);
+                continue;
+            }
+
+            var request = node.PrepareAppendEntries(peerId);
+            if (request is null)
+            {
+                await Task.Delay(tick, cancellationToken);
+                continue;
+            }
+
+            lastSentTerm = request.Term;
+            lastSentAt = Stopwatch.GetTimestamp();
+
+            // Exactly one outstanding RPC for this peer. A different peer
+            // can make progress while this request is waiting for the network.
+            canSendPending = await ReplicateToPeerAsync(
+                peerId, address, request, cancellationToken);
+
+            // If we made progress and there is a backlog, send the next batch
+            // immediately. On transport errors/no progress, pace retries.
+            if (!canSendPending ||
+                !node.HasPendingReplication(peerId, request.Term))
+            {
+                await Task.Delay(tick, cancellationToken);
+            }
+        }
+    }
+
+    private async Task<bool> ReplicateToPeerAsync(
+        string peerId, string address, AppendEntriesRequest request,
         CancellationToken cancellationToken)
     {
-        var request = node.PrepareAppendEntries(peerId);
-        if (request is null)
-            return;
-        
         if (request.Entries.Count > 0)
         {
-            logger.LogInformation(
+            logger.LogDebug(
                 "SEND AppendEntries to {PeerId}: Term={Term}, PrevLogIndex={Prev}, " +
                 "Entries={Count}, FirstIndex={First}, LastIndex={Last}, LeaderCommit={Commit}",
-                peerId,
-                request.Term,
-                request.PrevLogIndex,
-                request.Entries.Count,
+                peerId, request.Term, request.PrevLogIndex, request.Entries.Count,
                 request.PrevLogIndex + 1,
-                request.PrevLogIndex + request.Entries.Count,
-                request.LeaderCommit
-            );
+                request.PrevLogIndex + request.Entries.Count, request.LeaderCommit);
         }
 
         try
         {
             var url = $"{address.TrimEnd('/')}/raft/append-entries";
             using var response = await httpClient.PostAsJsonAsync(
-                url,
-                request,
-                cancellationToken
-            );
+                url, request, cancellationToken);
 
             response.EnsureSuccessStatusCode();
-            
-            var result = await response.Content
-                .ReadFromJsonAsync<AppendEntriesResponse>(
-                    cancellationToken: cancellationToken
-                );
+
+            var result = await response.Content.ReadFromJsonAsync<AppendEntriesResponse>(
+                cancellationToken: cancellationToken);
 
             if (result is null)
             {
-                logger.LogWarning(
-                    "Empty AppendEntries response from {PeerId}",
-                    peerId
-                );
-                return;
+                logger.LogWarning("Empty AppendEntries response from {PeerId}", peerId);
+                node.MarkPeerUnavailable(peerId, request);
+                return false;
             }
 
-            node.HandleAppendEntriesResult(
-                peerId,
-                request,
-                result
-            );
-            
-            if (request.Entries.Count > 0 || !result.Success)
+            var progress = node.HandleAppendEntriesResult(peerId, request, result);
+            if (!result.Success || request.Entries.Count > 0)
             {
                 var state = node.GetPeerReplicationState(peerId);
-
-                logger.LogInformation(
-                    "RESPONSE from {PeerId}: Success={Success}, Term={Term}, " +
-                    "NextIndex={Next}, MatchIndex={Match}, CommitIndex={Commit}",
-                    peerId,
-                    result.Success,
-                    result.Term,
-                    state?.nextIndex,
-                    state?.matchIndex,
-                    node.GetCommitIndex()
-                );
-            }
-
-            if (!result.Success)
-            {
                 logger.LogDebug(
-                    "AppendEntries rejected by {PeerId}, term {Term}",
-                    peerId,
-                    result.Term
-                );
+                    "RESPONSE from {PeerId}: Success={Success}, Term={Term}, " +
+                    "ConflictTerm={ConflictTerm}, ConflictIndex={ConflictIndex}, " +
+                    "NextIndex={Next}, MatchIndex={Match}, CommitIndex={Commit}",
+                    peerId, result.Success, result.Term,
+                    result.ConflictTerm, result.ConflictIndex,
+                    state?.nextIndex, state?.matchIndex, node.GetCommitIndex());
             }
+
+            return progress;
         }
         catch (HttpRequestException ex)
         {
-            logger.LogWarning(
-                "Replication to {PeerId} failed: {Message}",
-                peerId,
-                ex.Message
-            );
+            logger.LogDebug("Replication to {PeerId} failed: {Message}", peerId, ex.Message);
         }
         catch (JsonException ex)
         {
-            logger.LogWarning(
-                "Invalid response from {PeerId}: {Message}",
-                peerId,
-                ex.Message
-            );
+            logger.LogWarning("Invalid response from {PeerId}: {Message}", peerId, ex.Message);
         }
-        catch (OperationCanceledException)
-            when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            logger.LogWarning(
-                "Replication to {PeerId} timed out",
-                peerId
-            );
+            logger.LogDebug("Replication to {PeerId} timed out", peerId);
         }
+
+        node.MarkPeerUnavailable(peerId, request);
+        return false;
     }
 }
