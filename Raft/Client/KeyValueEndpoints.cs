@@ -12,6 +12,8 @@ public static class KeyValueEndpoints
     {
         app.MapPost("/query", PostQueryAsync);
         app.MapPost("/cas", PostCasAsync);
+        app.MapPost("/lock", PostLockAsync);
+        app.MapPost("/release", PostReleaseAsync);
         app.MapGet("/query", GetQuery);
 
         app.MapGet("/log", (RaftNode node) =>
@@ -31,6 +33,20 @@ public static class KeyValueEndpoints
         RaftOptions options,
         CancellationToken cancellationToken) =>
         PostWriteAsync(request, service, options, CommandType.Cas, cancellationToken);
+
+    private static Task<IResult> PostLockAsync(
+        HttpRequest request,
+        KeyValueService service,
+        RaftOptions options,
+        CancellationToken cancellationToken) =>
+        PostWriteAsync(request, service, options, CommandType.AcquireLease, cancellationToken);
+
+    private static Task<IResult> PostReleaseAsync(
+        HttpRequest request,
+        KeyValueService service,
+        RaftOptions options,
+        CancellationToken cancellationToken) =>
+        PostWriteAsync(request, service, options, CommandType.ReleaseLease, cancellationToken);
 
     private static async Task<IResult> PostWriteAsync(
         HttpRequest request,
@@ -67,30 +83,54 @@ public static class KeyValueEndpoints
                 );
             }
 
-            // Undefined (missing) and explicit JSON null are different.
-            JsonElement expected = default;
-            if (type == CommandType.Cas &&
-                !root.TryGetProperty("expected", out expected))
+            if (type is CommandType.AcquireLease or CommandType.ReleaseLease)
             {
-                return ValidationError("body", "Expected is required", "expected");
-            }
+                if (string.IsNullOrEmpty(key.GetString()))
+                    return ValidationError("body", "Key cannot be empty", "key");
 
-            var valueField = type == CommandType.Cas ? "new" : "value";
-            if (!root.TryGetProperty(valueField, out var value))
+                if (!root.TryGetProperty("owner_id", out var owner) ||
+                    owner.ValueKind != JsonValueKind.String ||
+                    string.IsNullOrEmpty(owner.GetString()))
+                    return ValidationError("body", "Owner id must be a nonempty string", "owner_id");
+
+                double ttl = 0;
+                if (type == CommandType.AcquireLease &&
+                    (!root.TryGetProperty("ttl", out var ttlValue) ||
+                     ttlValue.ValueKind != JsonValueKind.Number ||
+                     !ttlValue.TryGetDouble(out ttl) ||
+                     !double.IsFinite(ttl) || ttl <= 0 || ttl > RaftCommand.MaxLeaseTtlSeconds))
+                    return ValidationError("body", "TTL must be a number greater than 0 and at most 86400", "ttl");
+
+                command = new RaftCommand(type, key.GetString(),
+                    OwnerId: owner.GetString(), TtlSeconds: ttl);
+            }
+            else
             {
-                return ValidationError(
-                    "body",
-                    "Value is required",
-                    valueField
+                // Undefined (missing) and explicit JSON null are different.
+                JsonElement expected = default;
+                if (type == CommandType.Cas &&
+                    !root.TryGetProperty("expected", out expected))
+                {
+                    return ValidationError("body", "Expected is required", "expected");
+                }
+
+                var valueField = type == CommandType.Cas ? "new" : "value";
+                if (!root.TryGetProperty(valueField, out var value))
+                {
+                    return ValidationError(
+                        "body",
+                        "Value is required",
+                        valueField
+                    );
+                }
+
+                command = new RaftCommand(
+                    type,
+                    key.GetString(),
+                    value.Clone(),
+                    type == CommandType.Cas ? expected.Clone() : default
                 );
             }
-
-            command = new RaftCommand(
-                type,
-                key.GetString(),
-                value.Clone(),
-                type == CommandType.Cas ? expected.Clone() : default
-            );
         }
         catch (JsonException)
         {
@@ -121,6 +161,14 @@ public static class KeyValueEndpoints
                             statusCode: StatusCodes.Status412PreconditionFailed);
                 }
 
+                if ((type == CommandType.AcquireLease &&
+                     result.Error is ("lease_held" or "owner_retired")) ||
+                    (type == CommandType.ReleaseLease &&
+                     result.Error is ("owner_retired" or "lease_changed")))
+                    return Results.Json(
+                        new { error = result.Error },
+                        statusCode: StatusCodes.Status412PreconditionFailed);
+
                 return Results.Problem("Command execution failed");
             }
 
@@ -135,6 +183,12 @@ public static class KeyValueEndpoints
                 request,
                 options
             );
+        }
+        catch (LeaderNotReadyException)
+        {
+            return Results.Json(
+                new { error = "leader_not_ready" },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
         }
         catch (EntryLostException)
         {

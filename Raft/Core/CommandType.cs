@@ -9,5 +9,8 @@ public enum CommandType
     Set,
     Get,
     NoOp,
-    Cas
+    Cas,
+    AcquireLease,
+    ReleaseLease,
+    ExpireLease
 }

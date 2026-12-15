@@ -21,14 +21,34 @@ public sealed class RaftNode
     private readonly StateMachine stateMachine = new();
     private readonly Dictionary<long, CommandResult> appliedResults = new();
 
+    // These clocks exist only on the current leader; they are never replicated.
+    private readonly TimeProvider leaseClock;
+    private readonly Dictionary<string, LeaseTimer> leaseTimers = new(StringComparer.Ordinal);
+    private long leaderBarrierIndex;
+
+    private sealed class LeaseTimer(LeaseRecord lease, long startedAt, double durationSeconds)
+    {
+        public LeaseRecord Lease { get; } = lease;
+        public long StartedAt { get; } = startedAt;
+        public double DurationSeconds { get; } = durationSeconds;
+        public bool ExpirationQueued { get; set; }
+    }
+
+    private bool LeaseReady =>
+        role == NodeRole.Leader && leaderBarrierIndex > 0 && lastApplied >= leaderBarrierIndex;
+
+    // Small conservative margin for bounded differences in monotonic clock rates.
+    private static double SafeLeaseDuration(double seconds) => seconds * 1.001 + 0.001;
+
     private bool commitPending;
     private long lastApplied = 0;
     private long electionStartedAt;
     private int electionTimeoutMs;
 
-    public RaftNode(RaftOptions options)
+    public RaftNode(RaftOptions options, TimeProvider? leaseClock = null)
     {
         this.options = options;
+        this.leaseClock = leaseClock ?? TimeProvider.System;
         nodeId = options.NodeId;
 
         memberIds = options.Nodes.Keys.ToHashSet(
@@ -43,10 +63,16 @@ public sealed class RaftNode
         {
             var index = lastApplied + 1;
             var entry = log[checked((int)(index - 1))];
-            var result = stateMachine.Apply(entry.Command);
+            var result = stateMachine.Apply(entry.Command, index);
 
             appliedResults[index] = result;
             lastApplied = index;
+
+            if (role == NodeRole.Leader && index == leaderBarrierIndex)
+                RebuildLeaseTimers();
+            else if (LeaseReady && entry.Command.Type is
+                     (CommandType.AcquireLease or CommandType.ReleaseLease or CommandType.ExpireLease))
+                RefreshLeaseTimer(entry.Command.Key!);
         }
     }
     
@@ -82,12 +108,84 @@ public sealed class RaftNode
     {
         lock (sync)
         {
-            if (role != NodeRole.Leader || !commitPending)
+            if (role != NodeRole.Leader)
                 return;
 
-            commitPending = false;
-            AdvanceCommitIndex();
+            if (commitPending)
+            {
+                commitPending = false;
+                AdvanceCommitIndex();
+            }
+
+            if (LeaseReady)
+                QueueExpiredLeases();
         }
+    }
+
+    private void RebuildLeaseTimers()
+    {
+        // The current-term NoOp has committed the preceding log prefix.
+        // A new leader cannot know how much real time passed on its predecessor,
+        // so conservatively wait a full recovery TTL for each inherited lease.
+        leaseTimers.Clear();
+        var now = leaseClock.GetTimestamp();
+        foreach (var (key, lease) in stateMachine.Leases.Active)
+            leaseTimers[key] = new LeaseTimer(lease, now, SafeLeaseDuration(lease.RecoveryTtlSeconds));
+    }
+
+    private void RefreshLeaseTimer(string key)
+    {
+        var lease = stateMachine.Leases.Get(key);
+        if (lease is null)
+        {
+            leaseTimers.Remove(key);
+            return;
+        }
+
+        var now = leaseClock.GetTimestamp();
+        var duration = SafeLeaseDuration(lease.TtlSeconds);
+        if (leaseTimers.TryGetValue(key, out var old))
+        {
+            if (old.Lease.Version == lease.Version)
+                return; // failed operation or obsolete expiration
+
+            // A shorter renewal must not prematurely revoke an earlier grant,
+            // e.g. when its response is delayed or lost.
+            if (old.Lease.OwnerId == lease.OwnerId)
+                duration = Math.Max(duration,
+                    old.DurationSeconds - leaseClock.GetElapsedTime(old.StartedAt, now).TotalSeconds);
+        }
+
+        leaseTimers[key] = new LeaseTimer(lease, now, duration);
+    }
+
+    private void QueueExpiredLeases()
+    {
+        var now = leaseClock.GetTimestamp();
+        foreach (var (key, timer) in leaseTimers)
+            QueueExpirationIfDue(key, timer, now);
+    }
+
+    private void QueueExpirationIfDue(string key, LeaseTimer timer, long now)
+    {
+        if (timer.ExpirationQueued ||
+            leaseClock.GetElapsedTime(timer.StartedAt, now).TotalSeconds < timer.DurationSeconds)
+            return;
+
+        // Never delete the lease directly: even expiration must be committed.
+        AppendLeaderEntry(new RaftCommand(CommandType.ExpireLease, key,
+            OwnerId: timer.Lease.OwnerId, LeaseVersion: timer.Lease.Version));
+        timer.ExpirationQueued = true;
+    }
+
+    private (long Index, long Term) AppendLeaderEntry(RaftCommand command)
+    {
+        log.Add(new LogEntry(currentTerm, command));
+
+        if (memberIds.Count == 1)
+            commitPending = true;
+
+        return (log.Count, currentTerm);
     }
 
     private void ResetElectionTimer()
@@ -116,6 +214,8 @@ public sealed class RaftNode
         nextIndex.Clear();
         matchIndex.Clear();
         commitPending = false;
+        leaderBarrierIndex = 0;
+        leaseTimers.Clear();
     }
     
     public CommandResult? TryGetAppliedResult(long index, long term)
@@ -249,6 +349,7 @@ public sealed class RaftNode
             leaderId = nodeId;
 
             var firstUnsentIndex = (long)log.Count + 1;
+            leaderBarrierIndex = firstUnsentIndex;
             foreach (var peerId in memberIds.Where(peerId => peerId != nodeId))
             {
                 nextIndex[peerId] = firstUnsentIndex;
@@ -579,27 +680,68 @@ public sealed class RaftNode
 
     public (long Index, long Term)? TryAppendClientEntry(RaftCommand command, out string? knownLeaderId)
     {
+        return TryAppendClientEntry(command, out knownLeaderId, out _);
+    }
+
+    public (long Index, long Term)? TryAppendClientEntry(
+        RaftCommand command, out string? knownLeaderId, out bool leaderNotReady)
+    {
         lock (sync)
         {
             knownLeaderId = leaderId;
+            leaderNotReady = false;
             if (role != NodeRole.Leader)
                 return null;
 
             if (!command.IsValid() ||
-                command.Type == CommandType.NoOp)
+                command.Type is CommandType.NoOp or CommandType.ExpireLease ||
+                (command.Type == CommandType.ReleaseLease && command.LeaseVersion != 0))
+                throw new ArgumentException("Invalid client command");
+
+            if (command.IsLeaseClientCommand)
             {
-                throw new ArgumentException(
-                    "Invalid client command"
-                );
+                if (!LeaseReady)
+                {
+                    leaderNotReady = true;
+                    return null;
+                }
+
+                // Handle TTL at admission too, not only on the periodic tick.
+                // If an expiration is due, its log index precedes this request.
+                if (leaseTimers.TryGetValue(command.Key!, out var timer))
+                    QueueExpirationIfDue(command.Key!, timer, leaseClock.GetTimestamp());
+
+                if (command.Type == CommandType.ReleaseLease)
+                {
+                    var current = stateMachine.Leases.Get(command.Key!);
+                    command = command with
+                    {
+                        LeaseVersion = current?.OwnerId == command.OwnerId ? current!.Version : 0
+                    };
+                }
             }
 
-            var entry = new LogEntry(currentTerm, command);
-            log.Add(entry);
+            return AppendLeaderEntry(command);
+        }
+    }
 
-            if (memberIds.Count == 1)
-                commitPending = true;
-
-            return (log.Count, currentTerm);
+    public object GetLeaseSnapshot()
+    {
+        lock (sync)
+        {
+            return new
+            {
+                NodeId = nodeId,
+                Role = role.ToString(),
+                CurrentTerm = currentTerm,
+                LeaseReady,
+                LastApplied = lastApplied,
+                ActiveLeases = stateMachine.Leases.Active
+                    .OrderBy(pair => pair.Key, StringComparer.Ordinal)
+                    .Select(pair => new { Key = pair.Key, Lease = pair.Value })
+                    .ToArray(),
+                RetiredCount = stateMachine.Leases.RetiredCount
+            };
         }
     }
     

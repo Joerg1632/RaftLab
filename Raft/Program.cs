@@ -122,6 +122,9 @@ app.MapGet("/debug/log",
     (RaftNode node) =>
         Results.Ok(node.GetLogSnapshot()));
 
+app.MapGet("/debug/leases",
+    (RaftNode node) => Results.Ok(node.GetLeaseSnapshot()));
+
 app.MapPost("/entries", async (
     ClientEntryRequest request,
     RaftNode node,
@@ -129,7 +132,7 @@ app.MapPost("/entries", async (
 {
     if (request.Command is null ||
         !request.Command.IsValid() ||
-        request.Command.Type == CommandType.NoOp)
+        request.Command.Type is not (CommandType.Set or CommandType.Get or CommandType.Cas))
     {
         return Results.BadRequest(new
         {
