@@ -9,7 +9,11 @@ public sealed record RaftCommand(
 
     [property: JsonIgnore(
         Condition = JsonIgnoreCondition.WhenWritingDefault)]
-    JsonElement Value = default
+    JsonElement Value = default,
+
+    [property: JsonIgnore(
+        Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    JsonElement Expected = default
 )
 {
     public bool IsValid()
@@ -18,15 +22,23 @@ public sealed record RaftCommand(
         {
             CommandType.Set =>
                 Key is not null &&
+                Value.ValueKind != JsonValueKind.Undefined &&
+                Expected.ValueKind == JsonValueKind.Undefined,
+
+            CommandType.Cas =>
+                Key is not null &&
+                Expected.ValueKind != JsonValueKind.Undefined &&
                 Value.ValueKind != JsonValueKind.Undefined,
 
             CommandType.Get =>
                 !string.IsNullOrEmpty(Key) &&
-                Value.ValueKind == JsonValueKind.Undefined,
+                Value.ValueKind == JsonValueKind.Undefined &&
+                Expected.ValueKind == JsonValueKind.Undefined,
 
             CommandType.NoOp =>
                 Key is null &&
-                Value.ValueKind == JsonValueKind.Undefined,
+                Value.ValueKind == JsonValueKind.Undefined &&
+                Expected.ValueKind == JsonValueKind.Undefined,
 
             _ => false
         };

@@ -8,5 +8,6 @@ public enum CommandType
     Unknown,
     Set,
     Get,
-    NoOp
+    NoOp,
+    Cas
 }

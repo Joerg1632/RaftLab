@@ -204,6 +204,126 @@ static void CommittedPrefix()
         "Committed prefix changed");
 }
 
+
+static JsonElement Json(string raw)
+{
+    using var document = JsonDocument.Parse(raw);
+    return document.RootElement.Clone();
+}
+
+static RaftCommand Cas(string key, string expected, string replacement) =>
+    new(CommandType.Cas, key, Json(replacement), Json(expected));
+
+static void CasValues()
+{
+    var sm = new StateMachine();
+
+    void Set(string key, string raw) =>
+        Check(sm.Apply(new RaftCommand(CommandType.Set, key, Json(raw))).Success,
+            "Seed set failed");
+
+    void Equal(string key, string raw) =>
+        Check(sm.Read(key) is { Success: true, Value: { } value } &&
+              JsonElement.DeepEquals(value, Json(raw)), "Unexpected value: " + key);
+
+    Check(sm.Apply(Cas("missing", "null", "1")).Error == "not_found",
+        "CAS must not create missing key");
+    Check(!sm.Read("missing").Success, "Missing key was created");
+
+    Set("null", "null");
+    Check(sm.Apply(Cas("null", "null", "1")).Success, "Stored null must match null");
+    Equal("null", "1");
+    Check(sm.Apply(Cas("null", "null", "2")).Error == "mismatch", "Null matched number");
+    Equal("null", "1");
+
+    Set("object", """{"a":[1,true,null],"b":{"x":"text"}}""");
+    Check(sm.Apply(Cas("object", """{"b":{"x":"text"},"a":[1.0,true,null]}""", "null")).Success,
+        "Object property order or numeric representation affected equality");
+    Equal("object", "null");
+
+    Set("array", "[1,2]");
+    Check(sm.Apply(Cas("array", "[2,1]", "0")).Error == "mismatch", "Array order ignored");
+    Equal("array", "[1,2]");
+
+    Set("bool", "true");
+    Check(sm.Apply(Cas("bool", "1", "false")).Error == "mismatch", "Boolean matched number");
+    Equal("bool", "true");
+
+    Set("number", "9007199254740993");
+    Check(sm.Apply(Cas("number", "9007199254740992", "0")).Error == "mismatch",
+        "Large integer rounded during equality");
+    Check(sm.Apply(Cas("number", "9007199254740993.0", "0")).Success,
+        "Equivalent numeric representation failed");
+
+    Set("string", "\"a\"");
+    Check(sm.Apply(Cas("string", "\"\\u0061\"", "\"b\"")).Success,
+        "Escaped JSON string did not match");
+    Equal("string", "\"b\"");
+
+    Set("", "0");
+    Check(sm.Apply(Cas("", "0", "1")).Success, "CAS contract allows an empty key");
+    Check(!new RaftCommand(CommandType.Cas, "x", Json("1")).IsValid(),
+        "Missing expected accepted");
+    Check(!new RaftCommand(CommandType.Cas, "x", Expected: Json("null")).IsValid(),
+        "Missing new accepted");
+    Check(!new RaftCommand(CommandType.Set, "x", Json("1"), Json("0")).IsValid(),
+        "Set accepted CAS-only field");
+}
+
+static void CasReplication()
+{
+    var leader = Node("node1", batch: 10);
+    var follower = Node("node2", batch: 10);
+    var term = Elect(leader);
+    Write(leader, "counter", 10);
+    CatchUp(leader, follower, "node2", term);
+
+    // Both operations enter the log before either can be applied.
+    var first = leader.TryAppendClientEntry(Cas("counter", "10", "11"))!.Value;
+    var second = leader.TryAppendClientEntry(Cas("counter", "10", "20"))!.Value;
+    leader.ProcessPendingWork();
+    Check(leader.GetEntryResult(first.Index, term).Result is null &&
+          leader.GetEntryResult(second.Index, term).Result is null,
+        "CAS returned before majority replication");
+    Check(leader.TryReadOnLeader("counter", out _)!.Value!.Value.GetInt32() == 10,
+        "CAS mutated state before commit");
+
+    // Exercise JSON serialization of the actual inter-node request, including expected.
+    var request = leader.PrepareAppendEntries("node2")!;
+    var wire = JsonSerializer.Serialize(request, JsonSerializerOptions.Web);
+    var decoded = JsonSerializer.Deserialize<AppendEntriesRequest>(wire, JsonSerializerOptions.Web)!;
+    Check(decoded.Entries.Count == 2 &&
+          decoded.Entries[0].Command.Expected.GetInt32() == 10,
+        "Expected was lost in RPC serialization");
+    var response = follower.HandleAppendEntries(decoded);
+    Check(response.Success, "Follower rejected CAS batch");
+    leader.HandleAppendEntriesResult("node2", request, response);
+    Check(leader.GetEntryResult(first.Index, term).Result is null,
+        "CAS result appeared before apply");
+    leader.ProcessPendingWork();
+
+    Check(leader.GetEntryResult(first.Index, term).Result is { Success: true },
+        "First CAS should win");
+    Check(leader.GetEntryResult(second.Index, term).Result is { Success: false, Error: "mismatch" },
+        "Second CAS should lose");
+    Check(leader.GetCommitIndex() == second.Index,
+        "Failed CAS must still advance commit index");
+    Check(Deliver(leader, follower, "node2").Success, "CAS commit heartbeat failed");
+    Check(follower.GetEntryResult(first.Index, term).Result is { Success: true } &&
+          follower.GetEntryResult(second.Index, term).Result is { Success: false, Error: "mismatch" },
+        "Follower CAS results differ");
+    Check(leader.TryReadOnLeader("counter", out _)!.Value!.Value.GetInt32() == 11,
+        "Losing CAS changed the value");
+
+    // Explicit null survives RPC serialization, unlike an absent field.
+    var nullCommand = Cas("counter", "null", "null");
+    var roundTrip = JsonSerializer.Deserialize<RaftCommand>(
+        JsonSerializer.Serialize(nullCommand, JsonSerializerOptions.Web),
+        JsonSerializerOptions.Web)!;
+    Check(roundTrip.IsValid() && roundTrip.Expected.ValueKind == JsonValueKind.Null &&
+          roundTrip.Value.ValueKind == JsonValueKind.Null, "JSON null lost in RPC");
+}
+
 ColdRecovery();
 Console.WriteLine("PASS: cold recovery / apply gating / follower read");
 ConflictHint(sharedTerm: true);
@@ -215,3 +335,8 @@ LostEntry();
 SingleNode();
 CommittedPrefix();
 Console.WriteLine("PASS: lost entry / single node / committed prefix");
+
+CasValues();
+Console.WriteLine("PASS: CAS JSON equality / null / missing key / validation");
+CasReplication();
+Console.WriteLine("PASS: CAS ordering / replication / apply gating / RPC serialization");
