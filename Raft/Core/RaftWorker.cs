@@ -126,12 +126,14 @@ public sealed class RaftWorker : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         using var timer = new PeriodicTimer(
-            TimeSpan.FromMilliseconds(50));
+            TimeSpan.FromMilliseconds(options.WorkerTickMs));
         
         try
         {
             while (await timer.WaitForNextTickAsync(stoppingToken))
             {
+                node.ProcessPendingWork();
+
                 var term = node.TryStartElection();
                 if (term.HasValue)
                 {

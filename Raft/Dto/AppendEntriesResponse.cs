@@ -2,5 +2,7 @@
 
 public sealed record AppendEntriesResponse(
     long Term,
-    bool Success
+    bool Success,
+    long? ConflictTerm = null,
+    long? ConflictIndex = null
 );

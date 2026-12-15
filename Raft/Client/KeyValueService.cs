@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Raft.Core;
+using Raft.Configuration;
 
 namespace Raft.Client;
 
@@ -7,9 +8,12 @@ public sealed class KeyValueService
 {
     private readonly RaftNode node;
 
-    public KeyValueService(RaftNode node)
+    private readonly RaftOptions options;
+
+    public KeyValueService(RaftNode node, RaftOptions options)
     {
         this.node = node;
+        this.options = options;
     }
 
     public async Task<(long Index, CommandResult Result)>
@@ -30,7 +34,7 @@ public sealed class KeyValueService
         var (index, term) = appended.Value;
 
         var startedAt = Stopwatch.GetTimestamp();
-        var timeout = TimeSpan.FromSeconds(3);
+        var timeout = TimeSpan.FromMilliseconds(options.ApplyTimeoutMs);
 
         while (true)
         {
@@ -48,7 +52,7 @@ public sealed class KeyValueService
             if (Stopwatch.GetElapsedTime(startedAt) >= timeout)
                 throw new TimeoutException("apply_timeout");
 
-            await Task.Delay(50, cancellationToken);
+            await Task.Delay(options.ResultPollIntervalMs, cancellationToken);
         }
     }
 }

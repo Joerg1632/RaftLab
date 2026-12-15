@@ -21,6 +21,7 @@ public sealed class RaftNode
     private readonly StateMachine stateMachine = new();
     private readonly Dictionary<long, CommandResult> appliedResults = new();
 
+    private bool commitPending;
     private long lastApplied = 0;
     private long electionStartedAt;
     private int electionTimeoutMs;
@@ -76,6 +77,19 @@ public sealed class RaftNode
         ApplyCommittedEntries();
     }
     
+    // Called by the Raft worker, not by each individual client/RPC.
+    public void ProcessPendingWork()
+    {
+        lock (sync)
+        {
+            if (role != NodeRole.Leader || !commitPending)
+                return;
+
+            commitPending = false;
+            AdvanceCommitIndex();
+        }
+    }
+
     private void ResetElectionTimer()
     {
         electionStartedAt = Stopwatch.GetTimestamp();
@@ -101,6 +115,7 @@ public sealed class RaftNode
     {
         nextIndex.Clear();
         matchIndex.Clear();
+        commitPending = false;
     }
     
     public CommandResult? TryGetAppliedResult(long index, long term)
@@ -245,7 +260,9 @@ public sealed class RaftNode
                 new RaftCommand(CommandType.NoOp)
             ));
 
-            AdvanceCommitIndex();
+            // A single node is its own majority; otherwise wait for an ACK.
+            if (memberIds.Count == 1)
+                commitPending = true;
 
             return true;
         }
@@ -345,7 +362,34 @@ public sealed class RaftNode
         }
     }
     
-    public void HandleAppendEntriesResult(
+    public bool HasPendingReplication(string peerId, long term)
+    {
+        lock (sync)
+        {
+            return role == NodeRole.Leader && currentTerm == term &&
+                   nextIndex.TryGetValue(peerId, out var next) &&
+                   next <= log.Count;
+        }
+    }
+
+    // In-memory peers may restart empty. Stop counting unconfirmed progress
+    // after a failed RPC; retain nextIndex as a probe until a conflict is known.
+    public void MarkPeerUnavailable(string peerId, AppendEntriesRequest request)
+    {
+        lock (sync)
+        {
+            if (role == NodeRole.Leader && currentTerm == request.Term &&
+                request.LeaderId == nodeId &&
+                nextIndex.TryGetValue(peerId, out var next) &&
+                next == request.PrevLogIndex + 1)
+            {
+                matchIndex[peerId] = 0;
+            }
+        }
+    }
+
+    // The return value permits an immediate next batch on success or progress.
+    public bool HandleAppendEntriesResult(
         string peerId,
         AppendEntriesRequest request,
         AppendEntriesResponse response)
@@ -355,50 +399,65 @@ public sealed class RaftNode
             if (response.Term > currentTerm)
             {
                 MoveToHigherTerm(response.Term);
-                return;
+                return false;
             }
-            
+
+            // Ignore replies from an old leadership term or obsolete probe.
             if (role != NodeRole.Leader ||
                 request.Term != currentTerm ||
                 response.Term != currentTerm ||
-                request.LeaderId != nodeId)
+                request.LeaderId != nodeId ||
+                !nextIndex.TryGetValue(peerId, out var next) ||
+                next != request.PrevLogIndex + 1)
             {
-                return;
+                return false;
             }
-
-            if (!nextIndex.TryGetValue(peerId, out var value))
-                return;
 
             if (response.Success)
             {
                 var replicatedThrough = checked(
-                    request.PrevLogIndex + request.Entries.Count
-                );
-                matchIndex[peerId] = Math.Max(matchIndex[peerId], replicatedThrough);
-                nextIndex[peerId] = Math.Max(value,matchIndex[peerId] + 1);
-                
-                AdvanceCommitIndex();
-                
-                return;
+                    request.PrevLogIndex + request.Entries.Count);
+                if (replicatedThrough > log.Count)
+                    return false;
+
+                if (matchIndex[peerId] != replicatedThrough)
+                {
+                    matchIndex[peerId] = replicatedThrough;
+                    commitPending = true;
+                }
+
+                nextIndex[peerId] = replicatedThrough + 1;
+                return true;
             }
-            
-            if (nextIndex[peerId] != request.PrevLogIndex + 1)
-                return;
 
-            var newNextIndex = Math.Max(
-                1L,
-                nextIndex[peerId] - 1
-            );
+            // A rejection contradicts the old probe. A restarted in-memory
+            // follower may have lost its entire prefix, not just one entry.
+            matchIndex[peerId] = 0;
 
-            matchIndex[peerId] = Math.Min(
-                matchIndex[peerId],
-                newNextIndex - 1
-            );
+            var fallback = Math.Max(1L, next - 1);
+            var proposed = response.ConflictIndex ?? fallback;
 
-            nextIndex[peerId] = newNextIndex;
+            if (response.ConflictTerm is long conflictTerm)
+            {
+                var lastPosition = log.FindLastIndex(
+                    entry => entry.Term == conflictTerm);
+
+                if (lastPosition >= 0)
+                {
+                    // List position is zero-based; Raft index is one-based.
+                    var afterTerm = (long)lastPosition + 2;
+                    if (afterTerm < next)
+                        proposed = afterTerm;
+                }
+            }
+
+            // Never move forward on rejection, even for an invalid hint.
+            var newNext = Math.Clamp(proposed, 1L, fallback);
+            nextIndex[peerId] = newNext;
+            return newNext < next;
         }
     }
-    
+
     public AppendEntriesResponse HandleAppendEntries(AppendEntriesRequest request)
     {
         lock (sync)
@@ -418,6 +477,7 @@ public sealed class RaftNode
 
             if (request.PrevLogIndex < 0 ||
                 request.PrevLogTerm < 0 ||
+                request.PrevLogTerm > request.Term ||
                 request.Entries is null ||
                 request.LeaderCommit < 0 ||
                 (request.PrevLogIndex == 0 &&
@@ -426,16 +486,20 @@ public sealed class RaftNode
                 return new AppendEntriesResponse(currentTerm, false);
             }
 
+            var previousTerm = request.PrevLogTerm;
             foreach (var entry in request.Entries)
             {
                 if (entry is null ||
                     entry.Term <= 0 ||
-                    entry.Term > request.Term||
+                    entry.Term > request.Term ||
+                    entry.Term < previousTerm ||
                     entry.Command is null ||
                     !entry.Command.IsValid())
                 {
                     return new AppendEntriesResponse(currentTerm, false);
                 }
+
+                previousTerm = entry.Term;
             }
 
             ClearReplicationState();
@@ -443,23 +507,37 @@ public sealed class RaftNode
             leaderId = request.LeaderId;
             ResetElectionTimer();
 
+            // Short log: the leader can jump straight to our first missing entry.
             if (request.PrevLogIndex > log.Count)
-                return new AppendEntriesResponse(currentTerm, false);
+                return new AppendEntriesResponse(
+                    currentTerm, false, ConflictIndex: (long)log.Count + 1);
 
             if (request.PrevLogIndex > 0)
             {
                 var prevPosition = checked((int)request.PrevLogIndex - 1);
                 if (log[prevPosition].Term != request.PrevLogTerm)
-                    return new AppendEntriesResponse(currentTerm, false);
+                {
+                    var conflictTerm = log[prevPosition].Term;
+                    while (prevPosition > 0 &&
+                           log[prevPosition - 1].Term == conflictTerm)
+                    {
+                        prevPosition--;
+                    }
+
+                    return new AppendEntriesResponse(
+                        currentTerm, false,
+                        ConflictTerm: conflictTerm,
+                        ConflictIndex: (long)prevPosition + 1);
+                }
             }
 
-            var updatedLog = new List<LogEntry>(log);
+            // All validation precedes mutation; no copy of the complete log.
             
             var logPosition = checked((int)request.PrevLogIndex);
             var incomingPosition = 0;
             while (incomingPosition < request.Entries.Count &&
-                   logPosition < updatedLog.Count &&
-                   updatedLog[logPosition].Term ==
+                   logPosition < log.Count &&
+                   log[logPosition].Term ==
                    request.Entries[incomingPosition].Term)
             {
                 logPosition++;
@@ -468,19 +546,16 @@ public sealed class RaftNode
             
             if (incomingPosition < request.Entries.Count)
             {
-                if (logPosition < updatedLog.Count)
+                if (logPosition < log.Count)
                 {
                     if (logPosition < commitIndex)
                         return new AppendEntriesResponse(currentTerm, false);
 
-                    updatedLog.RemoveRange(logPosition,updatedLog.Count - logPosition);
+                    log.RemoveRange(logPosition, log.Count - logPosition);
                 }
 
                 for (var i = incomingPosition; i < request.Entries.Count; i++)
-                    updatedLog.Add(request.Entries[i]);
-
-                log.Clear();
-                log.AddRange(updatedLog);
+                    log.Add(request.Entries[i]);
             }
 
             var matchedThrough = checked(request.PrevLogIndex + request.Entries.Count);
@@ -521,7 +596,8 @@ public sealed class RaftNode
             var entry = new LogEntry(currentTerm, command);
             log.Add(entry);
 
-            AdvanceCommitIndex();
+            if (memberIds.Count == 1)
+                commitPending = true;
 
             return (log.Count, currentTerm);
         }
@@ -538,6 +614,9 @@ public sealed class RaftNode
                 CurrentTerm = currentTerm,
                 LeaderId = leaderId,
                 CommitIndex = commitIndex,
+                LastApplied = lastApplied,
+                NextIndex = new Dictionary<string, long>(nextIndex),
+                MatchIndex = new Dictionary<string, long>(matchIndex),
 
                 Entries = log.Select((entry, i) => new
                 {
