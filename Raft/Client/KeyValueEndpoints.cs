@@ -11,16 +11,32 @@ public static class KeyValueEndpoints
         this WebApplication app)
     {
         app.MapPost("/query", PostQueryAsync);
+        app.MapPost("/cas", PostCasAsync);
         app.MapGet("/query", GetQuery);
 
         app.MapGet("/log", (RaftNode node) =>
             Results.Ok(node.GetUserLog()));
     }
 
-    private static async Task<IResult> PostQueryAsync(
+    private static Task<IResult> PostQueryAsync(
         HttpRequest request,
         KeyValueService service,
         RaftOptions options,
+        CancellationToken cancellationToken) =>
+        PostWriteAsync(request, service, options, CommandType.Set, cancellationToken);
+
+    private static Task<IResult> PostCasAsync(
+        HttpRequest request,
+        KeyValueService service,
+        RaftOptions options,
+        CancellationToken cancellationToken) =>
+        PostWriteAsync(request, service, options, CommandType.Cas, cancellationToken);
+
+    private static async Task<IResult> PostWriteAsync(
+        HttpRequest request,
+        KeyValueService service,
+        RaftOptions options,
+        CommandType type,
         CancellationToken cancellationToken)
     {
         RaftCommand command;
@@ -51,19 +67,29 @@ public static class KeyValueEndpoints
                 );
             }
 
-            if (!root.TryGetProperty("value", out var value))
+            // Undefined (missing) and explicit JSON null are different.
+            JsonElement expected = default;
+            if (type == CommandType.Cas &&
+                !root.TryGetProperty("expected", out expected))
+            {
+                return ValidationError("body", "Expected is required", "expected");
+            }
+
+            var valueField = type == CommandType.Cas ? "new" : "value";
+            if (!root.TryGetProperty(valueField, out var value))
             {
                 return ValidationError(
                     "body",
                     "Value is required",
-                    "value"
+                    valueField
                 );
             }
 
             command = new RaftCommand(
-                CommandType.Set,
+                type,
                 key.GetString(),
-                value.Clone()
+                value.Clone(),
+                type == CommandType.Cas ? expected.Clone() : default
             );
         }
         catch (JsonException)
@@ -83,7 +109,20 @@ public static class KeyValueEndpoints
                 );
 
             if (!result.Success)
+            {
+                if (type == CommandType.Cas)
+                {
+                    if (result.Error == "not_found")
+                        return Results.NotFound(new { error = "not_found" });
+
+                    if (result.Error == "mismatch")
+                        return Results.Json(
+                            new { error = "mismatch" },
+                            statusCode: StatusCodes.Status412PreconditionFailed);
+                }
+
                 return Results.Problem("Command execution failed");
+            }
 
             return Results.Ok(
                 new HashtableWriteOutput(index)

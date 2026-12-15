@@ -28,6 +28,7 @@ public sealed class StateMachine
         return command.Type switch
         {
             CommandType.Set => ApplySet(command),
+            CommandType.Cas => ApplyCas(command),
             CommandType.Get => ApplyGet(command),
             CommandType.NoOp => new CommandResult(true, null),
 
@@ -47,6 +48,19 @@ public sealed class StateMachine
         return new CommandResult(true, value);
     }
     
+    // Called only during ordered application under RaftNode's lock.
+    // Failed comparisons are applied log entries too; they do not mutate KV.
+    private CommandResult ApplyCas(RaftCommand command)
+    {
+        if (!state.TryGetValue(command.Key!, out var current))
+            return new CommandResult(false, null, "not_found");
+
+        if (!JsonElement.DeepEquals(current, command.Expected))
+            return new CommandResult(false, null, "mismatch");
+
+        return ApplySet(command);
+    }
+
     private CommandResult ApplyGet(RaftCommand command)
     {
         return Read(command.Key!);
