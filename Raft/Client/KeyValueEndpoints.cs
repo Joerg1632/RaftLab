@@ -33,7 +33,6 @@ public static class KeyValueEndpoints
             );
 
             var root = document.RootElement;
-
             if (root.ValueKind != JsonValueKind.Object)
             {
                 return ValidationError(

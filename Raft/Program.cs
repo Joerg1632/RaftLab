@@ -4,6 +4,11 @@ using Raft.Dto;
 using Raft.Client;
 
 var builder = WebApplication.CreateBuilder(args);
+builder.WebHost.ConfigureKestrel(options =>
+{
+    options.Limits.MaxRequestBodySize = null;
+});
+
 var options = builder.Configuration
     .GetSection(RaftOptions.SectionName)
     .Get<RaftOptions>()
