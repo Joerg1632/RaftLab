@@ -27,8 +27,6 @@ public sealed class RaftHeartbeatWorker : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        // One independent loop per peer. WhenAll joins their lifetimes,
-        // not individual rounds of replication.
         var tasks = options.Nodes
             .Where(peer => peer.Key != options.NodeId)
             .Select(peer => RunPeerAsync(peer.Key, peer.Value, stoppingToken))
@@ -63,8 +61,6 @@ public sealed class RaftHeartbeatWorker : BackgroundService
                 continue;
             }
 
-            // Send a heartbeat when idle. Healthy peers can receive queued
-            // writes on the next tick without waiting a full heartbeat.
             if (lastSentTerm == term &&
                 Stopwatch.GetElapsedTime(lastSentAt) < heartbeat &&
                 !(canSendPending && node.HasPendingReplication(peerId, term.Value)))
@@ -83,13 +79,9 @@ public sealed class RaftHeartbeatWorker : BackgroundService
             lastSentTerm = request.Term;
             lastSentAt = Stopwatch.GetTimestamp();
 
-            // Exactly one outstanding RPC for this peer. A different peer
-            // can make progress while this request is waiting for the network.
             canSendPending = await ReplicateToPeerAsync(
                 peerId, address, request, cancellationToken);
 
-            // If we made progress and there is a backlog, send the next batch
-            // immediately. On transport errors/no progress, pace retries.
             if (!canSendPending ||
                 !node.HasPendingReplication(peerId, request.Term))
             {

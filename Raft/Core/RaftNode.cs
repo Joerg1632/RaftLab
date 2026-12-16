@@ -21,7 +21,6 @@ public sealed class RaftNode
     private readonly StateMachine stateMachine = new();
     private readonly Dictionary<long, CommandResult> appliedResults = new();
 
-    // These clocks exist only on the current leader; they are never replicated.
     private readonly TimeProvider leaseClock;
     private readonly Dictionary<string, LeaseTimer> leaseTimers = new(StringComparer.Ordinal);
     private long leaderBarrierIndex;
@@ -37,7 +36,6 @@ public sealed class RaftNode
     private bool LeaseReady =>
         role == NodeRole.Leader && leaderBarrierIndex > 0 && lastApplied >= leaderBarrierIndex;
 
-    // Small conservative margin for bounded differences in monotonic clock rates.
     private static double SafeLeaseDuration(double seconds) => seconds * 1.001 + 0.001;
 
     private bool commitPending;
@@ -103,7 +101,6 @@ public sealed class RaftNode
         ApplyCommittedEntries();
     }
     
-    // Called by the Raft worker, not by each individual client/RPC.
     public void ProcessPendingWork()
     {
         lock (sync)
@@ -124,9 +121,6 @@ public sealed class RaftNode
 
     private void RebuildLeaseTimers()
     {
-        // The current-term NoOp has committed the preceding log prefix.
-        // A new leader cannot know how much real time passed on its predecessor,
-        // so conservatively wait a full recovery TTL for each inherited lease.
         leaseTimers.Clear();
         var now = leaseClock.GetTimestamp();
         foreach (var (key, lease) in stateMachine.Leases.Active)
@@ -147,10 +141,8 @@ public sealed class RaftNode
         if (leaseTimers.TryGetValue(key, out var old))
         {
             if (old.Lease.Version == lease.Version)
-                return; // failed operation or obsolete expiration
+                return;
 
-            // A shorter renewal must not prematurely revoke an earlier grant,
-            // e.g. when its response is delayed or lost.
             if (old.Lease.OwnerId == lease.OwnerId)
                 duration = Math.Max(duration,
                     old.DurationSeconds - leaseClock.GetElapsedTime(old.StartedAt, now).TotalSeconds);
@@ -172,7 +164,6 @@ public sealed class RaftNode
             leaseClock.GetElapsedTime(timer.StartedAt, now).TotalSeconds < timer.DurationSeconds)
             return;
 
-        // Never delete the lease directly: even expiration must be committed.
         AppendLeaderEntry(new RaftCommand(CommandType.ExpireLease, key,
             OwnerId: timer.Lease.OwnerId, LeaseVersion: timer.Lease.Version));
         timer.ExpirationQueued = true;
@@ -361,7 +352,6 @@ public sealed class RaftNode
                 new RaftCommand(CommandType.NoOp)
             ));
 
-            // A single node is its own majority; otherwise wait for an ACK.
             if (memberIds.Count == 1)
                 commitPending = true;
 
@@ -473,8 +463,6 @@ public sealed class RaftNode
         }
     }
 
-    // In-memory peers may restart empty. Stop counting unconfirmed progress
-    // after a failed RPC; retain nextIndex as a probe until a conflict is known.
     public void MarkPeerUnavailable(string peerId, AppendEntriesRequest request)
     {
         lock (sync)
@@ -489,7 +477,6 @@ public sealed class RaftNode
         }
     }
 
-    // The return value permits an immediate next batch on success or progress.
     public bool HandleAppendEntriesResult(
         string peerId,
         AppendEntriesRequest request,
@@ -503,7 +490,6 @@ public sealed class RaftNode
                 return false;
             }
 
-            // Ignore replies from an old leadership term or obsolete probe.
             if (role != NodeRole.Leader ||
                 request.Term != currentTerm ||
                 response.Term != currentTerm ||
@@ -531,8 +517,6 @@ public sealed class RaftNode
                 return true;
             }
 
-            // A rejection contradicts the old probe. A restarted in-memory
-            // follower may have lost its entire prefix, not just one entry.
             matchIndex[peerId] = 0;
 
             var fallback = Math.Max(1L, next - 1);
@@ -545,14 +529,12 @@ public sealed class RaftNode
 
                 if (lastPosition >= 0)
                 {
-                    // List position is zero-based; Raft index is one-based.
                     var afterTerm = (long)lastPosition + 2;
                     if (afterTerm < next)
                         proposed = afterTerm;
                 }
             }
 
-            // Never move forward on rejection, even for an invalid hint.
             var newNext = Math.Clamp(proposed, 1L, fallback);
             nextIndex[peerId] = newNext;
             return newNext < next;
@@ -608,7 +590,6 @@ public sealed class RaftNode
             leaderId = request.LeaderId;
             ResetElectionTimer();
 
-            // Short log: the leader can jump straight to our first missing entry.
             if (request.PrevLogIndex > log.Count)
                 return new AppendEntriesResponse(
                     currentTerm, false, ConflictIndex: (long)log.Count + 1);
@@ -632,7 +613,6 @@ public sealed class RaftNode
                 }
             }
 
-            // All validation precedes mutation; no copy of the complete log.
             
             var logPosition = checked((int)request.PrevLogIndex);
             var incomingPosition = 0;
@@ -706,8 +686,6 @@ public sealed class RaftNode
                     return null;
                 }
 
-                // Handle TTL at admission too, not only on the periodic tick.
-                // If an expiration is due, its log index precedes this request.
                 if (leaseTimers.TryGetValue(command.Key!, out var timer))
                     QueueExpirationIfDue(command.Key!, timer, leaseClock.GetTimestamp());
 

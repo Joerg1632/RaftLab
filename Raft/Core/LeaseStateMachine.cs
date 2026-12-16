@@ -1,12 +1,8 @@
 namespace Raft.Core;
 
-// Version is the one-based index of the last successful acquisition/renewal.
-// RecoveryTtlSeconds preserves an upper bound for earlier grants with longer TTLs.
 public sealed record LeaseRecord(
     string OwnerId, double TtlSeconds, double RecoveryTtlSeconds, long Version);
 
-// Deterministic replicated state. No clocks and no local expiration here.
-// All calls are serialized by RaftNode's lock while applying committed entries.
 internal sealed class LeaseStateMachine
 {
     private readonly Dictionary<string, LeaseRecord> active = new(StringComparer.Ordinal);
@@ -55,8 +51,6 @@ internal sealed class LeaseStateMachine
         var key = command.Key!;
         var current = Get(key);
 
-        // A renewal or a new owner may have changed the version since scheduling.
-        // In that case the old expiration is a harmless no-op.
         if (current is not null && current.OwnerId == command.OwnerId &&
             current.Version == command.LeaseVersion)
             Retire(key, current);

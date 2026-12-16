@@ -3,7 +3,6 @@ using Raft.Configuration;
 using Raft.Core;
 using Raft.Dto;
 
-// Dependency-free deterministic core checks; no HTTP server or NuGet test runner.
 static void Check(bool condition, string message)
 {
     if (!condition)
@@ -85,7 +84,6 @@ static void ColdRecovery()
     CatchUp(leader, follower, "node2", term);
     Check(leader.GetCommitIndex() == 6, "Initial prefix not committed");
 
-    // Same leader, one other node unavailable, previously matched peer restarts.
     follower = Node("node2");
     var pending = Write(leader, "new", 999);
     leader.ProcessPendingWork();
@@ -278,7 +276,6 @@ static void CasReplication()
     Write(leader, "counter", 10);
     CatchUp(leader, follower, "node2", term);
 
-    // Both operations enter the log before either can be applied.
     var first = leader.TryAppendClientEntry(Cas("counter", "10", "11"))!.Value;
     var second = leader.TryAppendClientEntry(Cas("counter", "10", "20"))!.Value;
     leader.ProcessPendingWork();
@@ -288,7 +285,6 @@ static void CasReplication()
     Check(leader.TryReadOnLeader("counter", out _)!.Value!.Value.GetInt32() == 10,
         "CAS mutated state before commit");
 
-    // Exercise JSON serialization of the actual inter-node request, including expected.
     var request = leader.PrepareAppendEntries("node2")!;
     var wire = JsonSerializer.Serialize(request, JsonSerializerOptions.Web);
     var decoded = JsonSerializer.Deserialize<AppendEntriesRequest>(wire, JsonSerializerOptions.Web)!;
@@ -315,7 +311,6 @@ static void CasReplication()
     Check(leader.TryReadOnLeader("counter", out _)!.Value!.Value.GetInt32() == 11,
         "Losing CAS changed the value");
 
-    // Explicit null survives RPC serialization, unlike an absent field.
     var nullCommand = Cas("counter", "null", "null");
     var roundTrip = JsonSerializer.Deserialize<RaftCommand>(
         JsonSerializer.Serialize(nullCommand, JsonSerializerOptions.Web),
@@ -365,8 +360,8 @@ static void LeaseLifecycle()
     Check(ApplySingle(leader, Acquire("x", "b", 10)).Error == "lease_held",
         "Renewed lease expired at original deadline");
     clock.Advance(5);
-    leader.ProcessPendingWork(); // schedules expiration
-    leader.ProcessPendingWork(); // commits expiration
+    leader.ProcessPendingWork();
+    leader.ProcessPendingWork();
     Check(ApplySingle(leader, Acquire("x", "a", 10)).Error == "owner_retired",
         "Expired token reused");
     Check(ApplySingle(leader, Acquire("x", "b", 10)).Success, "Free key not acquired");
@@ -421,7 +416,6 @@ static void LeaseShortRenewalAndAdmission()
     clock.Advance(2);
     Check(ApplySingle(leader, Acquire("x", "b", 1)).Error == "lease_held",
         "Short renewal revoked the prior grant too early");
-    // No worker tick between crossing the deadline and submitting the request.
     clock.Advance(8);
     Check(ApplySingle(leader, Acquire("x", "b", 1)).Success,
         "Admission did not schedule due expiration before acquisition");
@@ -448,7 +442,6 @@ static void LeaseFailover()
     Check(newLeader.GetEntryResult(grant.Index, oldTerm).Result is { Success: true },
         "Grant not applied on follower");
 
-    // New leader's local clock has an arbitrary origin.
     newClock.Advance(10000);
     var newTerm = Elect(newLeader);
     Check(newLeader.TryAppendClientEntry(Acquire("resource", "b", 10), out _, out var notReady) is null &&
