@@ -106,7 +106,6 @@ public static class KeyValueEndpoints
             }
             else
             {
-                // Undefined (missing) and explicit JSON null are different.
                 JsonElement expected = default;
                 if (type == CommandType.Cas &&
                     !root.TryGetProperty("expected", out expected))

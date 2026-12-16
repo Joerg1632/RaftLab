@@ -55,8 +55,6 @@ public sealed class StateMachine
         return new CommandResult(true, value);
     }
     
-    // Called only during ordered application under RaftNode's lock.
-    // Failed comparisons are applied log entries too; they do not mutate KV.
     private CommandResult ApplyCas(RaftCommand command)
     {
         if (!state.TryGetValue(command.Key!, out var current))

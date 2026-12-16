@@ -59,11 +59,9 @@ public sealed record RaftCommand(
                 double.IsFinite(TtlSeconds) &&
                 TtlSeconds > 0 && TtlSeconds <= MaxLeaseTtlSeconds,
 
-            // Version 0 means the leader observed no matching active lease.
             CommandType.ReleaseLease =>
                 noJson && leaseIdentity && TtlSeconds == 0 && LeaseVersion >= 0,
 
-            // Expiration is internal; the leader specifies exactly which lease to retire.
             CommandType.ExpireLease =>
                 noJson && leaseIdentity && TtlSeconds == 0 && LeaseVersion > 0,
 
