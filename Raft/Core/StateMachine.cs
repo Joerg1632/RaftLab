@@ -14,7 +14,11 @@ public sealed class StateMachine
         StringComparer.Ordinal
     );
 
-    public CommandResult Apply(RaftCommand command)
+    private readonly LeaseStateMachine leases = new();
+
+    internal LeaseStateMachine Leases => leases;
+
+    public CommandResult Apply(RaftCommand command, long index = 0)
     {
         if (!command.IsValid())
         {
@@ -31,6 +35,9 @@ public sealed class StateMachine
             CommandType.Cas => ApplyCas(command),
             CommandType.Get => ApplyGet(command),
             CommandType.NoOp => new CommandResult(true, null),
+            CommandType.AcquireLease => leases.Acquire(command, index),
+            CommandType.ReleaseLease => leases.Release(command),
+            CommandType.ExpireLease => leases.Expire(command),
 
             _ => new CommandResult(
                 false,

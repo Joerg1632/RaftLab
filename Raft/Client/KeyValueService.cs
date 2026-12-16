@@ -25,11 +25,17 @@ public sealed class KeyValueService
 
         var appended = node.TryAppendClientEntry(
             command,
-            out var knownLeaderId
+            out var knownLeaderId,
+            out var leaderNotReady
         );
 
         if (appended is null)
+        {
+            if (leaderNotReady)
+                throw new LeaderNotReadyException();
+
             throw new NotLeaderException(knownLeaderId);
+        }
 
         var (index, term) = appended.Value;
 

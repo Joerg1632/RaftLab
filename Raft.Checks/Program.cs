@@ -10,7 +10,7 @@ static void Check(bool condition, string message)
         throw new InvalidOperationException(message);
 }
 
-static RaftNode Node(string id, int batch = 2, bool single = false)
+static RaftNode Node(string id, int batch = 2, bool single = false, TimeProvider? leaseClock = null)
 {
     var nodes = new Dictionary<string, string>
     {
@@ -28,7 +28,7 @@ static RaftNode Node(string id, int batch = 2, bool single = false)
         ElectionTimeoutMinMs = 1,
         ElectionTimeoutMaxMs = 2,
         MaxEntriesPerAppend = batch
-    });
+    }, leaseClock);
 }
 
 static long Elect(RaftNode node, int votes = 2)
@@ -324,6 +324,167 @@ static void CasReplication()
           roundTrip.Value.ValueKind == JsonValueKind.Null, "JSON null lost in RPC");
 }
 
+
+static RaftCommand Acquire(string key, string owner, double ttl) =>
+    new(CommandType.AcquireLease, key, OwnerId: owner, TtlSeconds: ttl);
+
+static RaftCommand Release(string key, string owner) =>
+    new(CommandType.ReleaseLease, key, OwnerId: owner);
+
+static CommandResult ApplySingle(RaftNode node, RaftCommand command)
+{
+    var entry = node.TryAppendClientEntry(command)
+        ?? throw new InvalidOperationException("Lease command not accepted");
+    Check(node.GetEntryResult(entry.Index, entry.Term).Result is null,
+        "Lease command applied before worker commit");
+    node.ProcessPendingWork();
+    return node.GetEntryResult(entry.Index, entry.Term).Result
+        ?? throw new InvalidOperationException("Lease command not applied");
+}
+
+static void LeaseLifecycle()
+{
+    var clock = new ManualLeaseClock();
+    var leader = Node("node1", single: true, leaseClock: clock);
+    Elect(leader, votes: 1);
+    Check(leader.TryAppendClientEntry(Acquire("x", "a", 10), out _, out var notReady) is null &&
+          notReady, "Lease admitted before current-term barrier");
+    leader.ProcessPendingWork();
+
+    Check(ApplySingle(leader, new RaftCommand(CommandType.Set, "x", Json("123"))).Success,
+        "KV seed failed");
+    Check(ApplySingle(leader, Acquire("x", "a", 10)).Success, "Acquisition failed");
+    Check(ApplySingle(leader, Acquire("x", "b", 10)).Error == "lease_held", "Second owner granted");
+    Check(ApplySingle(leader, Release("x", "b")).Error == "owner_retired", "Foreign release succeeded");
+    Check(leader.TryReadOnLeader("x", out _)!.Value!.Value.GetInt32() == 123,
+        "Lease modified KV namespace");
+
+    clock.Advance(5);
+    Check(ApplySingle(leader, Acquire("x", "a", 10)).Success, "Renewal failed");
+    clock.Advance(6);
+    Check(ApplySingle(leader, Acquire("x", "b", 10)).Error == "lease_held",
+        "Renewed lease expired at original deadline");
+    clock.Advance(5);
+    leader.ProcessPendingWork(); // schedules expiration
+    leader.ProcessPendingWork(); // commits expiration
+    Check(ApplySingle(leader, Acquire("x", "a", 10)).Error == "owner_retired",
+        "Expired token reused");
+    Check(ApplySingle(leader, Acquire("x", "b", 10)).Success, "Free key not acquired");
+    Check(ApplySingle(leader, Release("x", "a")).Error == "owner_retired", "Old owner released new lease");
+    Check(ApplySingle(leader, Release("x", "b")).Success, "Release failed");
+    Check(ApplySingle(leader, Release("x", "b")).Error == "owner_retired", "Repeated release succeeded");
+    Check(ApplySingle(leader, Acquire("x", "b", 10)).Error == "owner_retired", "Released token reused");
+    Check(ApplySingle(leader, Acquire("x", "c", 10)).Success, "Release did not free key");
+}
+
+static void LeaseVersionChecks()
+{
+    var sm = new StateMachine();
+    Check(sm.Apply(Acquire("x", "a", 10), 1).Success, "Seed lease failed");
+    Check(sm.Apply(Acquire("x", "a", 5), 2).Success, "Renew failed");
+    Check(sm.Apply(Release("x", "a") with { LeaseVersion = 1 }, 3).Error == "lease_changed",
+        "Stale release removed a renewed lease");
+    Check(sm.Apply(new RaftCommand(CommandType.ExpireLease, "x", OwnerId: "a", LeaseVersion: 1), 4).Success,
+        "Stale expire should be a no-op");
+    Check(sm.Apply(Acquire("x", "b", 10), 5).Error == "lease_held", "Stale expiry removed renewed lease");
+    Check(sm.Apply(Release("x", "a") with { LeaseVersion = 2 }, 6).Success, "Versioned release failed");
+    Check(sm.Apply(Acquire("x", "b", 10), 7).Success, "New owner failed");
+    Check(sm.Apply(new RaftCommand(CommandType.ExpireLease, "x", OwnerId: "a", LeaseVersion: 2), 8).Success,
+        "Old expiry failed");
+    Check(sm.Apply(Acquire("x", "c", 10), 9).Error == "lease_held", "Old expiry removed new owner");
+
+    foreach (var command in new[] { Acquire("x", "owner", 0.125),
+        Release("x", "owner") with { LeaseVersion = 7 },
+        new RaftCommand(CommandType.ExpireLease, "x", OwnerId: "owner", LeaseVersion: 7) })
+    {
+        var decoded = JsonSerializer.Deserialize<RaftCommand>(
+            JsonSerializer.Serialize(command, JsonSerializerOptions.Web), JsonSerializerOptions.Web)!;
+        Check(decoded.IsValid() && decoded == command, "Lease RPC round trip failed");
+    }
+
+    Check(!Acquire("", "a", 1).IsValid() && !Acquire("x", "", 1).IsValid() &&
+          !Acquire("x", "a", 0).IsValid() && !Acquire("x", "a", -1).IsValid() &&
+          !Acquire("x", "a", 86401).IsValid() && !Acquire("x", "a", double.NaN).IsValid() &&
+          !Acquire("x", "a", double.PositiveInfinity).IsValid() &&
+          Acquire("x", "a", 86400).IsValid(), "Lease validation failed");
+}
+
+static void LeaseShortRenewalAndAdmission()
+{
+    var clock = new ManualLeaseClock();
+    var leader = Node("node1", single: true, leaseClock: clock);
+    Elect(leader, votes: 1);
+    leader.ProcessPendingWork();
+    Check(ApplySingle(leader, Acquire("x", "a", 10)).Success, "Seed failed");
+    clock.Advance(1);
+    Check(ApplySingle(leader, Acquire("x", "a", 1)).Success, "Short renewal failed");
+    clock.Advance(2);
+    Check(ApplySingle(leader, Acquire("x", "b", 1)).Error == "lease_held",
+        "Short renewal revoked the prior grant too early");
+    // No worker tick between crossing the deadline and submitting the request.
+    clock.Advance(8);
+    Check(ApplySingle(leader, Acquire("x", "b", 1)).Success,
+        "Admission did not schedule due expiration before acquisition");
+    Check(ApplySingle(leader, Acquire("x", "a", 1)).Error == "owner_retired",
+        "Expired previous owner reused");
+}
+
+static void LeaseFailover()
+{
+    var oldClock = new ManualLeaseClock();
+    var newClock = new ManualLeaseClock();
+    var oldLeader = Node("node1", batch: 10, leaseClock: oldClock);
+    var newLeader = Node("node2", batch: 10, leaseClock: newClock);
+    var oldTerm = Elect(oldLeader);
+    CatchUp(oldLeader, newLeader, "node2", oldTerm);
+    var grant = oldLeader.TryAppendClientEntry(Acquire("resource", "a", 10))!.Value;
+    var competing = oldLeader.TryAppendClientEntry(Acquire("resource", "b", 10))!.Value;
+    oldLeader.ProcessPendingWork();
+    Check(oldLeader.GetEntryResult(grant.Index, oldTerm).Result is null, "Grant before quorum");
+    CatchUp(oldLeader, newLeader, "node2", oldTerm);
+    Check(oldLeader.GetEntryResult(grant.Index, oldTerm).Result is { Success: true } &&
+          oldLeader.GetEntryResult(competing.Index, oldTerm).Result is { Error: "lease_held" },
+        "Concurrent acquisition order incorrect");
+    Check(newLeader.GetEntryResult(grant.Index, oldTerm).Result is { Success: true },
+        "Grant not applied on follower");
+
+    // New leader's local clock has an arbitrary origin.
+    newClock.Advance(10000);
+    var newTerm = Elect(newLeader);
+    Check(newLeader.TryAppendClientEntry(Acquire("resource", "b", 10), out _, out var notReady) is null &&
+          notReady, "New leader admitted lease before committing NoOp");
+    CatchUp(newLeader, oldLeader, "node1", newTerm);
+
+    var blocked = newLeader.TryAppendClientEntry(Acquire("resource", "b", 10))!.Value;
+    CatchUp(newLeader, oldLeader, "node1", newTerm);
+    Check(newLeader.GetEntryResult(blocked.Index, newTerm).Result is { Error: "lease_held" },
+        "Failover granted inherited active lease early");
+
+    newClock.Advance(9);
+    var stillBlocked = newLeader.TryAppendClientEntry(Acquire("resource", "b", 10))!.Value;
+    CatchUp(newLeader, oldLeader, "node1", newTerm);
+    Check(newLeader.GetEntryResult(stillBlocked.Index, newTerm).Result is { Error: "lease_held" },
+        "Inherited lease expired prematurely");
+    newClock.Advance(2);
+    var acquired = newLeader.TryAppendClientEntry(Acquire("resource", "b", 10))!.Value;
+    CatchUp(newLeader, oldLeader, "node1", newTerm);
+    Check(newLeader.GetEntryResult(acquired.Index, newTerm).Result is { Success: true } &&
+          oldLeader.GetEntryResult(acquired.Index, newTerm).Result is { Success: true },
+        "Inherited lease not retired and reacquired after recovery TTL");
+
+    var cold = Node("node3", batch: 10);
+    var rejected = Deliver(newLeader, cold, "node3");
+    Check(!rejected.Success && rejected.ConflictIndex == 1, "Cold node did not reject prefix");
+    CatchUp(newLeader, cold, "node3", newTerm);
+    Check(cold.GetEntryResult(acquired.Index, newTerm).Result is { Success: true },
+        "Cold node did not replay lease log");
+    var retired = newLeader.TryAppendClientEntry(Acquire("resource", "a", 10))!.Value;
+    CatchUp(newLeader, cold, "node3", newTerm);
+    Check(newLeader.GetEntryResult(retired.Index, newTerm).Result is { Error: "owner_retired" } &&
+          cold.GetEntryResult(retired.Index, newTerm).Result is { Error: "owner_retired" },
+        "Retired owner not preserved in replay");
+}
+
 ColdRecovery();
 Console.WriteLine("PASS: cold recovery / apply gating / follower read");
 ConflictHint(sharedTerm: true);
@@ -340,3 +501,20 @@ CasValues();
 Console.WriteLine("PASS: CAS JSON equality / null / missing key / validation");
 CasReplication();
 Console.WriteLine("PASS: CAS ordering / replication / apply gating / RPC serialization");
+
+LeaseLifecycle();
+Console.WriteLine("PASS: lease acquire / renew / release / expiry / namespace");
+LeaseVersionChecks();
+Console.WriteLine("PASS: lease version / retired token / validation / serialization");
+LeaseShortRenewalAndAdmission();
+Console.WriteLine("PASS: short renewal safety / expiration at admission");
+LeaseFailover();
+Console.WriteLine("PASS: lease quorum / leader barrier / failover / cold replay");
+
+sealed class ManualLeaseClock : TimeProvider
+{
+    private long timestamp;
+    public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+    public override long GetTimestamp() => timestamp;
+    public void Advance(double seconds) => timestamp += TimeSpan.FromSeconds(seconds).Ticks;
+}
