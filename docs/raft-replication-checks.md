@@ -33,3 +33,37 @@ Defaults deliberately remain the previous values until measurements: heartbeat 3
 - Real three-process cold recovery with one peer down, new writes during catch-up, and a slow peer alongside a healthy majority.
 - 10,000-write load test with persistent HTTP connections and verification of every successful write.
 - No persistence, CAS, lease or fencing changes in this PR. No claim of safety across arbitrary loss of volatile state.
+
+## Quorum reads and network isolation
+
+GET /query waits for the leader's current-term NoOp and captures the commit
+index. A majority must confirm the term through AppendEntries prepared after
+the read started. The leader serves the read once it has applied that index.
+Concurrent reads can share probes. GET adds no log entries. A timeout after
+ApplyTimeoutMs returns 503 read_timeout. A node that steps down redirects
+to a known leader (307) or returns 503 leader_unknown.
+
+CheckQuorum uses ElectionTimeoutMinMs as the initial grace period and rolling
+contact window. Each peer counts once. Losing contact with a majority makes
+the leader step down without clearing its vote for that term.
+
+For Toxiproxy, keep Raft:Nodes set to client-facing URLs on every node.
+ListenUrl overrides the local bind address. RpcNodes overrides only outgoing
+votes and replication, per destination. Both default to the corresponding
+Nodes addresses. For example, on node1 with local proxies listening on
+15012 and 15013 and forwarding to node2 and node3 respectively, run from Raft/
+
+```bash
+Raft__NodeId=node1 Raft__ListenUrl=http://127.0.0.1:5001 \
+Raft__Nodes__node1=http://127.0.0.1:5001 \
+Raft__Nodes__node2=http://127.0.0.1:5002 \
+Raft__Nodes__node3=http://127.0.0.1:5003 \
+Raft__RpcNodes__node2=http://127.0.0.1:15012 \
+Raft__RpcNodes__node3=http://127.0.0.1:15013 \
+dotnet run --no-launch-profile
+```
+
+Configure the other four directed links on node2 and node3 similarly.
+Check /debug/node on each process for effective peer URLs. Isolate both
+directions for the leader, leaving the client ports reachable. Verify that
+the minority cannot serve a stale GET and the majority can still commit CAS.

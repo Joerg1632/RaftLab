@@ -24,6 +24,55 @@ public sealed class RaftNode
     private readonly TimeProvider leaseClock;
     private readonly Dictionary<string, LeaseTimer> leaseTimers = new(StringComparer.Ordinal);
     private long leaderBarrierIndex;
+    private long electedAt;
+    private readonly Dictionary<string, long> lastContact = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> readAcks = new(StringComparer.Ordinal);
+    private long readRound;
+    private long confirmedRound;
+    private TaskCompletionSource? readProgress;
+
+    private void NotifyReaders()
+    {
+        readProgress?.TrySetResult();
+        readProgress = null;
+    }
+
+    private void ConfirmReadRound(string peerId, long round)
+    {
+        if (round <= confirmedRound || round <= readAcks.GetValueOrDefault(peerId))
+            return;
+
+        readAcks[peerId] = round;
+        // The leader counts itself. A later round confirms all earlier reads.
+        var requiredPeers = memberIds.Count / 2;
+        if (readAcks.Count < requiredPeers)
+            return;
+
+        var quorumRound = readAcks.Values.OrderDescending().ElementAt(requiredPeers - 1);
+        if (quorumRound > confirmedRound)
+        {
+            confirmedRound = quorumRound;
+            NotifyReaders();
+        }
+    }
+
+    private bool HasRecentQuorum()
+    {
+        if (memberIds.Count == 1)
+            return true;
+
+        var now = leaseClock.GetTimestamp();
+        var window = TimeSpan.FromMilliseconds(options.ElectionTimeoutMinMs);
+        if (leaseClock.GetElapsedTime(electedAt, now) < window)
+            return true;
+
+        var active = 1;
+        foreach (var timestamp in lastContact.Values)
+            if (leaseClock.GetElapsedTime(timestamp, now) < window)
+                active++;
+
+        return active > memberIds.Count / 2;
+    }
 
     private sealed class LeaseTimer(LeaseRecord lease, long startedAt, double durationSeconds)
     {
@@ -33,7 +82,7 @@ public sealed class RaftNode
         public bool ExpirationQueued { get; set; }
     }
 
-    private bool LeaseReady =>
+    private bool LeaderReady =>
         role == NodeRole.Leader && leaderBarrierIndex > 0 && lastApplied >= leaderBarrierIndex;
 
     private static double SafeLeaseDuration(double seconds) => seconds * 1.001 + 0.001;
@@ -67,8 +116,11 @@ public sealed class RaftNode
             lastApplied = index;
 
             if (role == NodeRole.Leader && index == leaderBarrierIndex)
+            {
                 RebuildLeaseTimers();
-            else if (LeaseReady && entry.Command.Type is
+                NotifyReaders();
+            }
+            else if (LeaderReady && entry.Command.Type is
                      (CommandType.AcquireLease or CommandType.ReleaseLease or CommandType.ExpireLease))
                 RefreshLeaseTimer(entry.Command.Key!);
         }
@@ -108,13 +160,23 @@ public sealed class RaftNode
             if (role != NodeRole.Leader)
                 return;
 
+            if (!HasRecentQuorum())
+            {
+                // Step down in this term, preserving the vote already cast.
+                role = NodeRole.Follower;
+                leaderId = null;
+                ClearReplicationState();
+                ResetElectionTimer();
+                return;
+            }
+
             if (commitPending)
             {
                 commitPending = false;
                 AdvanceCommitIndex();
             }
 
-            if (LeaseReady)
+            if (LeaderReady)
                 QueueExpiredLeases();
         }
     }
@@ -202,6 +264,10 @@ public sealed class RaftNode
     
     private void ClearReplicationState()
     {
+        lastContact.Clear();
+        readAcks.Clear();
+        readRound = confirmedRound = 0;
+        NotifyReaders();
         nextIndex.Clear();
         matchIndex.Clear();
         commitPending = false;
@@ -337,6 +403,7 @@ public sealed class RaftNode
                 return false;
 
             role = NodeRole.Leader;
+            electedAt = leaseClock.GetTimestamp();
             leaderId = nodeId;
 
             var firstUnsentIndex = (long)log.Count + 1;
@@ -449,7 +516,7 @@ public sealed class RaftNode
                 prevLogTerm,
                 entries,
                 commitIndex
-            );
+            ) { ReadRound = readRound };
         }
     }
     
@@ -459,7 +526,8 @@ public sealed class RaftNode
         {
             return role == NodeRole.Leader && currentTerm == term &&
                    nextIndex.TryGetValue(peerId, out var next) &&
-                   next <= log.Count;
+                   (next <= log.Count ||
+                    (confirmedRound < readRound && readAcks.GetValueOrDefault(peerId) < readRound));
         }
     }
 
@@ -500,6 +568,7 @@ public sealed class RaftNode
                 return false;
             }
 
+            lastContact[peerId] = leaseClock.GetTimestamp();
             if (response.Success)
             {
                 var replicatedThrough = checked(
@@ -514,6 +583,7 @@ public sealed class RaftNode
                 }
 
                 nextIndex[peerId] = replicatedThrough + 1;
+                ConfirmReadRound(peerId, request.ReadRound);
                 return true;
             }
 
@@ -680,7 +750,7 @@ public sealed class RaftNode
 
             if (command.IsLeaseClientCommand)
             {
-                if (!LeaseReady)
+                if (!LeaderReady)
                 {
                     leaderNotReady = true;
                     return null;
@@ -712,7 +782,7 @@ public sealed class RaftNode
                 NodeId = nodeId,
                 Role = role.ToString(),
                 CurrentTerm = currentTerm,
-                LeaseReady,
+                LeaseReady = LeaderReady,
                 LastApplied = lastApplied,
                 ActiveLeases = stateMachine.Leases.Active
                     .OrderBy(pair => pair.Key, StringComparer.Ordinal)
@@ -776,18 +846,39 @@ public sealed class RaftNode
         }
     }
     
-    public CommandResult? TryReadOnLeader(
-        string key,
-        out string? knownLeaderId)
+    public async Task<(CommandResult? Result, string? LeaderId)> ReadOnLeaderAsync(
+        string key, CancellationToken cancellationToken)
     {
-        lock (sync)
+        long? term = null;
+        long round = 0;
+        long readIndex = 0;
+        while (true)
         {
-            knownLeaderId = leaderId;
+            cancellationToken.ThrowIfCancellationRequested();
+            Task progress;
+            lock (sync)
+            {
+                if (role != NodeRole.Leader || (term.HasValue && currentTerm != term))
+                    return (null, leaderId);
 
-            if (role != NodeRole.Leader)
-                return null;
+                term = currentTerm;
+                // First commit this term's NoOp. Only probes prepared after admission
+                // may confirm leadership at the captured commit index.
+                if (round == 0 && LeaderReady)
+                {
+                    readIndex = commitIndex;
+                    round = ++readRound;
+                }
 
-            return stateMachine.Read(key);
+                if (round != 0 && lastApplied >= readIndex &&
+                    (memberIds.Count == 1 || confirmedRound >= round))
+                    return (stateMachine.Read(key), nodeId);
+
+                readProgress ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+                progress = readProgress.Task;
+            }
+
+            await progress.WaitAsync(cancellationToken);
         }
     }
 }

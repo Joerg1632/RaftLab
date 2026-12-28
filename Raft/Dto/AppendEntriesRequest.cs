@@ -9,4 +9,9 @@ public sealed record AppendEntriesRequest(
     long PrevLogTerm,
     IReadOnlyList<LogEntry> Entries,
     long LeaderCommit
-);
+)
+{
+    // Local correlation only. The HTTP response belongs to this exact request.
+    [System.Text.Json.Serialization.JsonIgnore]
+    public long ReadRound { get; init; }
+}

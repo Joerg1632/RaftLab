@@ -1,0 +1,150 @@
+RaftLab — запуск трёх нод для бенчей
+====================================
+
+Команды для macOS, zsh. Все три ноды работают на одной машине.
+Открой четыре вкладки терминала. В каждой сначала выполни
+
+cd ~/Projects/RaftLab
+
+1. Подготовка
+-------------
+
+В четвёртой вкладке собери проект один раз и запусти внутренние проверки
+
+dotnet build Raft -c Release
+dotnet run --project Raft.Checks -c Release
+
+Дождись успешной сборки и строк PASS. Raft.Checks проверяет логику
+кластера. Официальные бенчи запускаются отдельно на стенде.
+
+В Raft/appsettings.json сейчас указаны клиентские адреса
+
+  node1    http://10.185.42.42:5001
+  node2    http://10.185.42.42:5002
+  node3    http://10.185.42.42:5003
+
+Убедись, что адрес 10.185.42.42 принадлежит машине с нодами
+
+ifconfig | grep 'inet 10.185.42.42 '
+
+Если вывода нет, замени IP во всех трёх адресах Raft → Nodes
+в Raft/appsettings.json и в командах проверки ниже. Для стенда нужен
+IP, доступный тестировщику и прокси. Для проверки только на этой машине
+можно использовать 127.0.0.1. Порты 5001–5003 должны быть свободны.
+
+Каждая вкладка показывает логи своей ноды. Уровень Debug включён для
+Raft и Program. Сборка остаётся Release. При старте ищи started election
+и became Leader, при репликации — SEND, RECEIVE и RESPONSE. Успешные
+пустые heartbeat в лог не выводятся. Под нагрузкой вывод может замедлить тесты.
+
+Выбери один режим запуска — раздел 2 или 3. После запуска перейди к разделу 4.
+
+
+2. Direct — 9 тестов
+--------------------
+
+Вкладка 1
+
+Raft__NodeId=node1 \
+Logging__LogLevel__Raft=Debug \
+Logging__LogLevel__Program=Debug \
+dotnet run --project Raft -c Release --no-build --no-launch-profile
+
+Вкладка 2
+
+Raft__NodeId=node2 \
+Logging__LogLevel__Raft=Debug \
+Logging__LogLevel__Program=Debug \
+dotnet run --project Raft -c Release --no-build --no-launch-profile
+
+Вкладка 3
+
+Raft__NodeId=node3 \
+Logging__LogLevel__Raft=Debug \
+Logging__LogLevel__Program=Debug \
+dotnet run --project Raft -c Release --no-build --no-launch-profile
+
+
+3. Toxiproxy — 11 тестов
+------------------------
+
+Если Direct уже запущен, сначала останови все три процесса через Ctrl+C.
+При остановке всего кластера данные в памяти теряются.
+
+До запуска узнай у стенда адреса входов прокси для межузлового трафика.
+В bech_update.md их нет. Ниже ПРИМЕР с шестью направлениями.
+Замени PROXY_IP и порты на реальные значения. Указывай адреса прокси,
+которые принимают трафик нод, а не адрес API управления Toxiproxy.
+Команды запускают ноды. Сами прокси должны быть настроены на стенде.
+
+  Откуда   Куда    Вход прокси (пример)      Назначение прокси
+  node1    node2   http://PROXY_IP:15012    10.185.42.42:5002
+  node1    node3   http://PROXY_IP:15013    10.185.42.42:5003
+  node2    node1   http://PROXY_IP:15021    10.185.42.42:5001
+  node2    node3   http://PROXY_IP:15023    10.185.42.42:5003
+  node3    node1   http://PROXY_IP:15031    10.185.42.42:5001
+  node3    node2   http://PROXY_IP:15032    10.185.42.42:5002
+
+Оставь прямые адреса в Raft → Nodes. Для каждого процесса через
+Raft__RpcNodes задаём только два исходящих направления. Если пропустить
+одно из них, по умолчанию нода пойдёт к этому соседу напрямую.
+
+Вкладка 1
+
+Raft__NodeId=node1 \
+Raft__RpcNodes__node2=http://PROXY_IP:15012 \
+Raft__RpcNodes__node3=http://PROXY_IP:15013 \
+Logging__LogLevel__Raft=Debug \
+Logging__LogLevel__Program=Debug \
+dotnet run --project Raft -c Release --no-build --no-launch-profile
+
+Вкладка 2
+
+Raft__NodeId=node2 \
+Raft__RpcNodes__node1=http://PROXY_IP:15021 \
+Raft__RpcNodes__node3=http://PROXY_IP:15023 \
+Logging__LogLevel__Raft=Debug \
+Logging__LogLevel__Program=Debug \
+dotnet run --project Raft -c Release --no-build --no-launch-profile
+
+Вкладка 3
+
+Raft__NodeId=node3 \
+Raft__RpcNodes__node1=http://PROXY_IP:15031 \
+Raft__RpcNodes__node2=http://PROXY_IP:15032 \
+Logging__LogLevel__Raft=Debug \
+Logging__LogLevel__Program=Debug \
+dotnet run --project Raft -c Release --no-build --no-launch-profile
+
+
+4. Проверка перед бенчами
+-------------------------
+
+Подожди 3–5 секунд после старта третьей ноды. В четвёртой вкладке выполни
+
+for port in 5001 5002 5003; do
+  echo "=== $port ==="
+  curl -fsS --max-time 5 "http://10.185.42.42:$port/status"
+  echo
+  curl -fsS --max-time 5 "http://10.185.42.42:$port/debug/node"
+  echo
+done
+
+Проверь ответы до включения сетевых сбоев
+
+  /status      Три разных nodeId, один Leader и два Follower.
+               У всех одинаковый leaderId и currentTerm.
+  /debug/node  В peers у каждой ноды два адреса. В Direct это прямые
+               адреса соседей, в Toxiproxy — входы соответствующих прокси.
+
+Если лидера нет, повтори проверку через несколько секунд. Если выборы
+продолжаются, проверь IP, доступность портов и направления прокси.
+Поле peers показывает конфигурацию. Фактический трафик проверяй
+по соединениям или счётчикам на стороне прокси.
+
+На стенде выбери «CAS и распределённые блокировки» в нужном режиме.
+Для клиентских запросов используй три прямых адреса из раздела 1.
+В bech_update.md нет команды запуска внешнего тестировщика.
+
+Во время проверки смены лидера оставь все три процесса запущенными.
+Изоляцией управляет стенд. После прогона нажми Ctrl+C во вкладках 1–3.

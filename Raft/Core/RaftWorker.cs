@@ -86,7 +86,7 @@ public sealed class RaftWorker : BackgroundService
             .Where(peer => peer.Key != options.NodeId)
             .Select(peer => RequestVoteAsync(
                 peer.Key,
-                peer.Value,
+                options.RpcAddress(peer.Key),
                 new VoteRequest(electionTerm, options.NodeId, lastLogIndex, lastLogTerm),
                 cancellationToken
             ))

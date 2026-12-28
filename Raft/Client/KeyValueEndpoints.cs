@@ -206,11 +206,12 @@ public static class KeyValueEndpoints
         }
     }
 
-    private static IResult GetQuery(
+    private static async Task<IResult> GetQuery(
         string? key,
         HttpRequest request,
         RaftNode node,
-        RaftOptions options)
+        RaftOptions options,
+        CancellationToken cancellationToken)
     {
         if (string.IsNullOrEmpty(key))
         {
@@ -221,10 +222,19 @@ public static class KeyValueEndpoints
             );
         }
 
-        var result = node.TryReadOnLeader(
-            key,
-            out var knownLeaderId
-        );
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(options.ApplyTimeoutMs);
+        CommandResult? result;
+        string? knownLeaderId;
+        try
+        {
+            (result, knownLeaderId) = await node.ReadOnLeaderAsync(key, timeout.Token);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return Results.Json(new { error = "read_timeout" },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
 
         if (result is null)
         {

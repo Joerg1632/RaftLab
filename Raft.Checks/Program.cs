@@ -9,7 +9,7 @@ static void Check(bool condition, string message)
         throw new InvalidOperationException(message);
 }
 
-static RaftNode Node(string id, int batch = 2, bool single = false, TimeProvider? leaseClock = null)
+static RaftNode Node(string id, int batch = 2, bool single = false, TimeProvider? leaseClock = null, int size = 3)
 {
     var nodes = new Dictionary<string, string>
     {
@@ -17,6 +17,8 @@ static RaftNode Node(string id, int batch = 2, bool single = false, TimeProvider
         ["node2"] = "http://localhost:5002",
         ["node3"] = "http://localhost:5003"
     };
+    for (var i = 4; i <= size; i++)
+        nodes[$"node{i}"] = $"http://localhost:{5000 + i}";
     if (single)
         nodes = new() { [id] = nodes[id] };
 
@@ -27,7 +29,7 @@ static RaftNode Node(string id, int batch = 2, bool single = false, TimeProvider
         ElectionTimeoutMinMs = 1,
         ElectionTimeoutMaxMs = 2,
         MaxEntriesPerAppend = batch
-    }, leaseClock);
+    }, leaseClock ?? new ManualLeaseClock());
 }
 
 static long Elect(RaftNode node, int votes = 2)
@@ -96,8 +98,7 @@ static void ColdRecovery()
     var state = leader.GetPeerReplicationState("node2");
     Check(state.HasValue && state.Value.nextIndex == 1 && state.Value.matchIndex == 0,
         "Stale progress must be reset");
-    Check(follower.TryReadOnLeader("new", out var knownLeader) is null &&
-          knownLeader == "node1", "Follower must not serve local reads");
+    Check(follower.ReadOnLeaderAsync("new", default).Result is (null, "node1"), "Follower must not serve local reads");
 
     while (leader.HasPendingReplication("node2", term))
     {
@@ -268,7 +269,7 @@ static void CasValues()
         "Set accepted CAS-only field");
 }
 
-static void CasReplication()
+static async Task CasReplication()
 {
     var leader = Node("node1", batch: 10);
     var follower = Node("node2", batch: 10);
@@ -282,8 +283,7 @@ static void CasReplication()
     Check(leader.GetEntryResult(first.Index, term).Result is null &&
           leader.GetEntryResult(second.Index, term).Result is null,
         "CAS returned before majority replication");
-    Check(leader.TryReadOnLeader("counter", out _)!.Value!.Value.GetInt32() == 10,
-        "CAS mutated state before commit");
+    var beforeCommit = leader.ReadOnLeaderAsync("counter", default);
 
     var request = leader.PrepareAppendEntries("node2")!;
     var wire = JsonSerializer.Serialize(request, JsonSerializerOptions.Web);
@@ -294,6 +294,8 @@ static void CasReplication()
     var response = follower.HandleAppendEntries(decoded);
     Check(response.Success, "Follower rejected CAS batch");
     leader.HandleAppendEntriesResult("node2", request, response);
+    Check((await beforeCommit.WaitAsync(TimeSpan.FromSeconds(1))).Result!.Value!.Value.GetInt32() == 10,
+        "CAS mutated state before commit");
     Check(leader.GetEntryResult(first.Index, term).Result is null,
         "CAS result appeared before apply");
     leader.ProcessPendingWork();
@@ -304,11 +306,12 @@ static void CasReplication()
         "Second CAS should lose");
     Check(leader.GetCommitIndex() == second.Index,
         "Failed CAS must still advance commit index");
+    var afterCommit = leader.ReadOnLeaderAsync("counter", default);
     Check(Deliver(leader, follower, "node2").Success, "CAS commit heartbeat failed");
     Check(follower.GetEntryResult(first.Index, term).Result is { Success: true } &&
           follower.GetEntryResult(second.Index, term).Result is { Success: false, Error: "mismatch" },
         "Follower CAS results differ");
-    Check(leader.TryReadOnLeader("counter", out _)!.Value!.Value.GetInt32() == 11,
+    Check((await afterCommit.WaitAsync(TimeSpan.FromSeconds(1))).Result!.Value!.Value.GetInt32() == 11,
         "Losing CAS changed the value");
 
     var nullCommand = Cas("counter", "null", "null");
@@ -351,7 +354,7 @@ static void LeaseLifecycle()
     Check(ApplySingle(leader, Acquire("x", "a", 10)).Success, "Acquisition failed");
     Check(ApplySingle(leader, Acquire("x", "b", 10)).Error == "lease_held", "Second owner granted");
     Check(ApplySingle(leader, Release("x", "b")).Error == "owner_retired", "Foreign release succeeded");
-    Check(leader.TryReadOnLeader("x", out _)!.Value!.Value.GetInt32() == 123,
+    Check(leader.ReadOnLeaderAsync("x", default).Result.Result!.Value!.Value.GetInt32() == 123,
         "Lease modified KV namespace");
 
     clock.Advance(5);
@@ -478,6 +481,83 @@ static void LeaseFailover()
         "Retired owner not preserved in replay");
 }
 
+static async Task ReadQuorum()
+{
+    var clock = new ManualLeaseClock();
+    var leader = Node("node1", leaseClock: clock);
+    var follower = Node("node2");
+    var term = Elect(leader);
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+    var token = timeout.Token;
+    var initial = leader.ReadOnLeaderAsync("missing", token);
+    Check(!initial.IsCompleted, "Read before current term barrier");
+    Deliver(leader, follower, "node2");
+    leader.ProcessPendingWork();
+    Check(SpinWait.SpinUntil(() => leader.HasPendingReplication("node2", term),
+        TimeSpan.FromSeconds(1)), "Read did not trigger a fresh heartbeat");
+    Deliver(leader, follower, "node2");
+    Check((await initial).Result is { Success: false }, "Missing key read failed");
+
+    var stale = leader.PrepareAppendEntries("node2")!;
+    var first = leader.ReadOnLeaderAsync("missing", token);
+    var probe = leader.PrepareAppendEntries("node2")!;
+    var second = leader.ReadOnLeaderAsync("missing", token);
+    leader.HandleAppendEntriesResult("node2", stale, follower.HandleAppendEntries(stale));
+    Check(!first.IsCompleted && !second.IsCompleted, "Old heartbeat authorized a read");
+    leader.HandleAppendEntriesResult("node2", probe, follower.HandleAppendEntries(probe));
+    await first;
+    Check(!second.IsCompleted, "In-flight probe authorized a later read");
+    clock.Advance(.0008);
+    Deliver(leader, follower, "node2");
+    await second;
+    clock.Advance(.0008);
+    leader.ProcessPendingWork();
+    Check(leader.GetLeaderTerm() == term && leader.GetCommitIndex() == 1,
+        "Healthy quorum lost or GET appended to log");
+
+    using var cancelled = new CancellationTokenSource();
+    var abandoned = leader.ReadOnLeaderAsync("missing", cancelled.Token);
+    cancelled.Cancel();
+    try { await abandoned; throw new Exception("Read ignored cancellation"); }
+    catch (OperationCanceledException) { }
+
+    var isolated = leader.ReadOnLeaderAsync("missing", token);
+    clock.Advance(.002);
+    leader.ProcessPendingWork();
+    Check((await isolated) is (null, null) &&
+          leader.GetStatus() is { Role: "Follower", VotedFor: "node1", LeaderId: null } &&
+          leader.GetLeaderTerm() is null, "Isolated node served read or retained leadership");
+    Check(!leader.HandleRequestVote(new VoteRequest(term, "node2", 1, term)).VoteGranted,
+        "Step-down allowed a second vote in the same term");
+}
+
+static async Task FiveNodeRead()
+{
+    var leader = Node("node1", size: 5);
+    var a = Node("node2", size: 5);
+    var b = Node("node3", size: 5);
+    Elect(leader, votes: 3);
+    Deliver(leader, a, "node2");
+    Deliver(leader, b, "node3");
+    leader.ProcessPendingWork();
+
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+    var first = leader.ReadOnLeaderAsync("x", timeout.Token);
+    var second = leader.ReadOnLeaderAsync("y", timeout.Token);
+    Deliver(leader, a, "node2");
+    Deliver(leader, a, "node2");
+    Check(!first.IsCompleted && !second.IsCompleted, "One peer counted twice");
+    Deliver(leader, b, "node3");
+    await Task.WhenAll(first, second);
+
+    var pending = leader.ReadOnLeaderAsync("z", timeout.Token);
+    leader.ObserveHigherTerm(leader.GetStatus().CurrentTerm + 1);
+    Check((await pending).Result is null, "Read crossed a term change");
+}
+
+await FiveNodeRead();
+await ReadQuorum();
+Console.WriteLine("PASS: ReadIndex / stale heartbeat / cancellation / CheckQuorum");
 ColdRecovery();
 Console.WriteLine("PASS: cold recovery / apply gating / follower read");
 ConflictHint(sharedTerm: true);
@@ -492,7 +572,7 @@ Console.WriteLine("PASS: lost entry / single node / committed prefix");
 
 CasValues();
 Console.WriteLine("PASS: CAS JSON equality / null / missing key / validation");
-CasReplication();
+await CasReplication();
 Console.WriteLine("PASS: CAS ordering / replication / apply gating / RPC serialization");
 
 LeaseLifecycle();

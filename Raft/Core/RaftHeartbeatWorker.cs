@@ -29,7 +29,7 @@ public sealed class RaftHeartbeatWorker : BackgroundService
     {
         var tasks = options.Nodes
             .Where(peer => peer.Key != options.NodeId)
-            .Select(peer => RunPeerAsync(peer.Key, peer.Value, stoppingToken))
+            .Select(peer => RunPeerAsync(peer.Key, options.RpcAddress(peer.Key), stoppingToken))
             .ToArray();
 
         try

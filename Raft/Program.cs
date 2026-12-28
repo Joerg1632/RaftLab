@@ -53,7 +53,14 @@ if (options.WorkerTickMs <= 0 ||
     throw new InvalidOperationException("Invalid Raft timing configuration.");
 }
 
-builder.WebHost.UseUrls(options.Nodes[options.NodeId]);
+foreach (var (id, address) in options.RpcNodes)
+{
+    if (!options.Nodes.ContainsKey(id) || !Uri.TryCreate(address, UriKind.Absolute, out var uri) ||
+        uri.Scheme is not ("http" or "https"))
+        throw new InvalidOperationException($"Invalid Raft RPC address for {id}");
+}
+
+builder.WebHost.UseUrls(options.ListenUrl ?? options.Nodes[options.NodeId]);
 builder.Services.AddSingleton(options);
 builder.Services.AddSingleton<RaftNode>();
 builder.Services.AddSingleton<KeyValueService>();
@@ -115,7 +122,7 @@ app.MapGet("/debug/node", (RaftOptions raft) =>
 
         Peers = raft.Nodes
             .Where(node => node.Key != raft.NodeId)
-            .ToDictionary(node => node.Key, node => node.Value)
+            .ToDictionary(node => node.Key, node => raft.RpcAddress(node.Key))
     });
 });
 
