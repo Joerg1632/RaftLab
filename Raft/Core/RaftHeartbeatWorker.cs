@@ -11,6 +11,7 @@ public sealed class RaftHeartbeatWorker : BackgroundService
     private readonly RaftNode node;
     private readonly RaftOptions options;
     private readonly HttpClient httpClient;
+    private readonly HttpClient replicationClient;
     private readonly ILogger<RaftHeartbeatWorker> logger;
 
     public RaftHeartbeatWorker(
@@ -23,6 +24,7 @@ public sealed class RaftHeartbeatWorker : BackgroundService
         this.options = options;
         this.logger = logger;
         httpClient = httpClientFactory.CreateClient("raft");
+        replicationClient = httpClientFactory.CreateClient("raft-replication");
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -107,7 +109,8 @@ public sealed class RaftHeartbeatWorker : BackgroundService
         try
         {
             var url = $"{address.TrimEnd('/')}/raft/append-entries";
-            using var response = await httpClient.PostAsJsonAsync(
+            var client = request.Entries.Count == 0 ? httpClient : replicationClient;
+            using var response = await client.PostAsJsonAsync(
                 url, request, cancellationToken);
 
             response.EnsureSuccessStatusCode();

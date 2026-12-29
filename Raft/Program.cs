@@ -46,6 +46,7 @@ if (options.HeartbeatIntervalMs <= 0 ||
 if (options.WorkerTickMs <= 0 ||
     options.WorkerTickMs > options.HeartbeatIntervalMs ||
     options.RpcTimeoutMs <= 0 ||
+    options.AppendEntriesTimeoutMs <= 0 ||
     options.ApplyTimeoutMs <= 0 ||
     options.ResultPollIntervalMs <= 0 ||
     options.ResultPollIntervalMs > options.ApplyTimeoutMs)
@@ -66,9 +67,25 @@ builder.Services.AddSingleton<RaftNode>();
 builder.Services.AddSingleton<KeyValueService>();
 builder.Services.AddHostedService<RaftWorker>();
 builder.Services.AddHttpClient("raft", client =>
-{
-    client.Timeout = TimeSpan.FromMilliseconds(options.RpcTimeoutMs);
-});
+    {
+        client.Timeout = TimeSpan.FromMilliseconds(options.RpcTimeoutMs);
+    })
+    .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+    {
+        PooledConnectionLifetime = TimeSpan.FromSeconds(2),
+        PooledConnectionIdleTimeout = TimeSpan.FromSeconds(1)
+    });
+
+builder.Services.AddHttpClient("raft-replication", client =>
+    {
+        client.Timeout = TimeSpan.FromMilliseconds(
+            Math.Max(options.RpcTimeoutMs, options.AppendEntriesTimeoutMs));
+    })
+    .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+    {
+        PooledConnectionLifetime = TimeSpan.FromSeconds(2),
+        PooledConnectionIdleTimeout = TimeSpan.FromSeconds(1)
+    });
 builder.Services.AddHostedService<RaftHeartbeatWorker>();
 var app = builder.Build();
 
@@ -177,5 +194,5 @@ app.MapPost("/entries", async (
 });
 
 app.MapKeyValueEndpoints();
-    
-app.Run();    
+
+app.Run();
